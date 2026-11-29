@@ -7,7 +7,7 @@ With POLARIS, you can explore climate datasets without going through the downloa
 * Web interface: https://iharpv.cs.umn.edu.
 * Command-line interface [setup](#command-line-interface-setup)
 * Supported queries [list](#supported-queries)
-* Available data [citations](#available-data-citations)
+* Available data [citations](#citations-for-data-in-polaris)
 
 
 Additional documentation:
@@ -66,7 +66,7 @@ Queries needing *data **not in** POLARIS* must first download data and will take
 | Dataset | ERA5, CARRA, WHOI, ... |
 | Dataset parameters | height, domain, ... |
 
-## Available data citations
+## Citations of data in POLARIS
 
 *NOAA Climate Data Record (CDR) of Sea Surface Temperature - WHOI, Version 2*
 
@@ -127,9 +127,9 @@ Like the POLARIS you can access online or through a CLI, a local POLARIS will:
 - Handle additional data download needed for a query.
 - Provide a CLI and interface to explore your data.
     - *Connect to Local server:*
-```bash 
-.venv/bin/polar-is --server http://127.0.0.1:8000 --output ./polar-is-results
-```
+    ```bash 
+    .venv/bin/polar-is --server http://127.0.0.1:8000 --output ./polar-is-results
+    ```
 
 
 ## Publications
@@ -146,4 +146,4 @@ erogeneous Polar Datasets. In The 34th ACM International Conference on
 Advances in Geographic Information Systems (SIGSPATIAL ’26), Novem-
 ber 03–06, 2026, Riverside, CA, USA. ACM, New York, NY, USA, 4 pages.
 https://doi.org/10.1145/3841645.3843382
-- Artifacts: 
+- Code: https://github.com/ana-e-uk/polar-is 
