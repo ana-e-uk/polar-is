@@ -25,8 +25,7 @@ npm run build
 cd ../../..
 ```
 
-For anonymous access on the university host, start FastAPI from the
-repository root:
+For anonymous access on the university host, start FastAPI from the repository root:
 
 ```bash
 export POLARIS_ACCESS_MODE=anonymous
@@ -79,8 +78,7 @@ For local development, run:
 POLARIS_ACCESS_MODE=anonymous .venv/bin/uvicorn api.interface.app:app --reload
 ```
 
-Then open <http://127.0.0.1:8000>. The interactive API documentation is at
-<http://127.0.0.1:8000/docs>.
+Then open <http://127.0.0.1:8000>.
 
 The asynchronous queue lives inside this process. Run one Uvicorn worker; multiple independent workers would have separate in-memory queues.
 

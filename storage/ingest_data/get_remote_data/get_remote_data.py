@@ -21,7 +21,7 @@ NOTE: interface handles having all correct inputs for each dataset, so this scri
 assumes that the input is correct.
 """
 
-from dataclass import dataclass, replace, asdict
+from dataclasses import dataclass, replace, asdict
 from typing import List, Any
 import csv
 from pathlib import Path
@@ -36,7 +36,7 @@ REMOTE REPOSITORY EXECUTORS
 #
 # Imports
 #
-from storage.ingest_data.get_remote_data.repo__copernicusclimatedatastore import executor as copernicusclimatedatastore_executor
+from storage.ingest_data.get_remote_data.repo_copernicusclimatedatastore import executor as copernicusclimatedatastore_executor
 from storage.ingest_data.get_remote_data.repo_nasaearthdata import executor as nasaearthdata_executor
 
 #
