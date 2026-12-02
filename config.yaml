@@ -65,6 +65,7 @@ name_docs: {
       },
       "variables": {
         "sst": "sea_surface_temperature",
+        "t2m": "2m_temperature",
         "2m_temperature": "2m_temperature",
         "istl1": "ice_temperature_layer_1",
         "istl2": "ice_temperature_layer_2",

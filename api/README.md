@@ -66,6 +66,24 @@ CLI:     https://iharpv.cs.umn.edu/api/v1/jobs
 
 * PolarIS enforces the shared job capacity and returns HTTP 429 with `Retry-After` when it is busy.
 
+* To end the current application session (started with Uvicorn using `nohum ... &` command):
+  * Find its PID
+  ```bash
+  lsof -nP -iTCP:8001 -sTCP:LISTEN
+  ```
+
+  * Stop that PID
+  ```bash
+  kill <PID>
+  ```
+
+  * Verify it stopped
+  ```bash
+  lsof -nP -iTCP:8001 -sTCP:LISTEN
+  ```
+
+* To end the application started in the foreground: `CTRL + C`
+
 
 ## Local development
 

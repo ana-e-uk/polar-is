@@ -30,13 +30,7 @@
 
 ## Start official web interface
 
-```bash
-nohup .venv/bin/uvicorn api.interface.app:app \
-  --host 0.0.0.0 \
-  --port 8001 \
-  --workers 1 \
-  > ../output.txt 2>&1 &
-```
+See **Run the built application** section in API [README.md](api/README.md).
 
 ## Project requirements
 
