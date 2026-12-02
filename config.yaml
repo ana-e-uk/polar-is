@@ -89,7 +89,9 @@ name_docs: {
         "units": "km"
       },
       "variables": {
-        "sst": "sea_surface_temperature"
+        "sst": "sea_surface_temperature",
+        "t2m": "2m_temperature",
+        "sp": "surface_pressure"
       },
       "additional_parameters": {
         "height": ["15m", "30m"],
