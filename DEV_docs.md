@@ -28,7 +28,7 @@
 **`tests/`** code tests, benchmarks
 
 
-## Start official web interface
+## Start web interface
 
 See **Run the built application** section in API [README.md](api/README.md).
 

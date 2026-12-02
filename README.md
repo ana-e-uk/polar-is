@@ -92,20 +92,22 @@ Queries needing *data **not in** POLARIS* must first download data and will take
 ## Create a local version of POLARIS
 Create a copy of POLARIS to manage the data in your local storage.
 
-1. Download this repository and install `polar-is`.
+1. Download this repository and install `polar-is` with Python 3.12 or newer.
     ```bash
     git clone https://github.com/ana-e-uk/polar-is.git
     cd polar-is
     python3 -m venv .venv
     .venv/bin/python -m pip install -e .
+    .venv/bin/python -m pip check
     ```
 
 2. Create `storage/data/data_to_manage.json`. This file lists the data you want to download or already have in local storage. 
 
+
 3. Check the initial parameters to tailor POLARIS to your data and storage.
     | Main files with system parameters | Contents |
     |---|---|
-    | `config.py` | * Dataset definitions <br>* Variable mappings<br>* Interface-facing titles for variables, repos, etc.<br>* Reducers<br>* Limits<br>* Combined policy |
+    | `config.yaml`, loaded by `polaris/config.py` | * Dataset definitions <br>* Variable mappings<br>* Interface-facing titles for variables, repos, etc.<br>* Reducers<br>* Limits<br>* Combined policy |
     | `aggregate_data.py` | * Temporal/spatial product policy |
     | `api/interface/frontend/src` | * Web controls and layout |
     | `api/interface/frontend/app.py` | * API routes and authentication |
@@ -114,17 +116,14 @@ Create a copy of POLARIS to manage the data in your local storage.
     | `storage/space_containers.py` | * Bucket definitions |
 
 4. Run `ingest_data.py`. This will:
-    * **Polulate the `data/` directory** that will store the catalogs, grids, and products of your data.
-    * **Donwload data** requested in `data_to_manage.json` or check local data exists. Adds dato `download_data.jsonl` when data is confirmed to be in storage.
-    * **Ingest the data** into POLARIS.
-    ```bash
-    python -m storage.ingest_data.ingest_data
-    ```
+    * Create the `data/` directory,
+    * Download `data_to_manage.json` data or check local data exists.
+    * Ingest data into POLARIS
+    
 
 Like the POLARIS you can access online or through a CLI, a local POLARIS will:
 - Pre-compute coarser spatial and temporal resolutions to speed-up common queries like heatmaps, timeseries, and filter queries. 
-- Handle the initial remote repository data requests and data downloads for all the repositories you have access to.
-- Handle additional data download needed for a query.
+- Ingest locally available data described by the downloaded-data manifest.
 - Provide a CLI and interface to explore your data.
     - *Connect to Local server:*
     ```bash 

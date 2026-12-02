@@ -72,6 +72,28 @@ def test_equal_weight_combination_uses_every_available_value():
     np.testing.assert_array_equal(source_count.values[:, 0, 0], [2, 1])
 
 
+def test_combined_builder_ignores_batch_without_configured_variable():
+    settings = SimpleNamespace(
+        combined_dataset={
+            "enabled": True,
+            "repository": "polaris",
+            "dataset": "combined",
+            "target_repository": "copernicusclimatedatastore",
+            "target_dataset": "era5_single_level",
+            "variables": ["sea_surface_temperature"],
+        }
+    )
+    records = [
+        {
+            "repository": "other",
+            "dataset": "temperature",
+            "variable": "2m_temperature",
+        }
+    ]
+
+    assert build_combined_records(records, settings=settings) == []
+
+
 def test_rectilinear_grid_asset_retains_bounds_and_cell_area():
     data = _rectilinear_dataset(pd.date_range("2020-01-01", periods=1), 1.0)
 
