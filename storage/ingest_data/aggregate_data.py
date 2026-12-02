@@ -706,9 +706,9 @@ def _clear_metadata_atomically(path: Path) -> None:
     Path(temporary_name).replace(path)
 
 
-def aggregate_standardized_metadata() -> list[dict]:
+def aggregate_standardized_metadata(*, settings=None) -> list[dict]:
     """Run the hierarchy and consume its standardized inputs on success."""
-    settings = get_settings()
+    settings = settings or get_settings()
     records = read_metadata(settings.standardized_data_)
     from storage.ingest_data.combine_data import build_combined_records
 

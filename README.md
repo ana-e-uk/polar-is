@@ -145,4 +145,4 @@ erogeneous Polar Datasets. In The 34th ACM International Conference on
 Advances in Geographic Information Systems (SIGSPATIAL ’26), Novem-
 ber 03–06, 2026, Riverside, CA, USA. ACM, New York, NY, USA, 4 pages.
 https://doi.org/10.1145/3841645.3843382
-- Code: https://github.com/ana-e-uk/polar-is 
+- Code: https://github.com/ana-e-uk/polar-is

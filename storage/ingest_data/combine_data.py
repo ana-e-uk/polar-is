@@ -357,6 +357,13 @@ def build_combined_records(
             and record.get("dataset") == configuration["dataset"]
         )
     ]
+    combined_source_records = [
+        record
+        for record in source_records
+        if record.get("variable") in configuration["variables"]
+    ]
+    if not combined_source_records:
+        return []
     target_records = [
         record
         for record in source_records
@@ -369,9 +376,7 @@ def build_combined_records(
         )
 
     grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
-    for record in source_records:
-        if record.get("variable") not in configuration["variables"]:
-            continue
+    for record in combined_source_records:
         grouped.setdefault(_source_key(record), []).append(record)
 
     output_records = []
