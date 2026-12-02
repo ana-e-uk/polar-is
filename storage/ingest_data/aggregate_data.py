@@ -129,34 +129,68 @@ def infer_native_temporal_resolution(
     timestamp: xr.DataArray,
     declared_resolution: str,
 ) -> str:
-    """Infer supported native cadence from standardized timestamps."""
+    """Infer cadence while allowing gaps in a declared regular series."""
+    declared = normalize_temporal_resolution(declared_resolution)
     index = pd.DatetimeIndex(timestamp.values)
+
     if not index.is_monotonic_increasing or not index.is_unique:
-        raise ValueError("timestamp must be strictly increasing and unique")
+        raise ValueError(
+            "timestamp must be strictly increasing and unique"
+        )
+
     if len(index) < 2:
-        return normalize_temporal_resolution(declared_resolution)
-    nanoseconds = index.to_numpy(dtype="datetime64[ns]").astype(np.int64)
+        return declared
+
+    nanoseconds = index.to_numpy(
+        dtype="datetime64[ns]"
+    ).astype(np.int64)
     differences = np.diff(nanoseconds)
-    if np.all(differences == pd.Timedelta(hours=1).value):
-        return "1H"
-    if np.all(differences == pd.Timedelta(hours=3).value):
-        return "3H"
-    if np.all(differences == pd.Timedelta(days=1).value):
-        return "1D"
-    if np.all(differences == pd.Timedelta(days=7).value):
-        return "1W"
+
+    fixed_intervals = {
+        "1H": pd.Timedelta(hours=1).value,
+        "3H": pd.Timedelta(hours=3).value,
+        "1D": pd.Timedelta(days=1).value,
+        "1W": pd.Timedelta(days=7).value,
+    }
+
+    # Preserve the existing behavior when the data have one exact,
+    # recognizable cadence.
+    for resolution, interval in fixed_intervals.items():
+        if np.all(differences == interval):
+            return resolution
+
     if all(
         current == previous + pd.offsets.MonthBegin(1)
         for previous, current in zip(index[:-1], index[1:])
     ):
         return "1MS"
+
     if all(
         current == previous + pd.offsets.YearBegin(1)
         for previous, current in zip(index[:-1], index[1:])
     ):
         return "1YS"
-    raise ValueError("Could not infer a supported uniform native time interval")
 
+    # A series may have missing observations. Accept its declared base
+    # cadence when every observed interval remains on that cadence.
+    declared_interval = fixed_intervals.get(declared)
+    if (
+        declared_interval is not None
+        and np.all(differences % declared_interval == 0)
+    ):
+        return declared
+
+    observed = sorted(
+        {
+            str(pd.Timedelta(int(value), unit="ns"))
+            for value in differences
+        }
+    )
+    raise ValueError(
+        "Could not infer a supported native time interval. "
+        f"Declared {declared_resolution!r}; observed intervals: "
+        f"{observed[:10]}"
+    )
 
 def _resample_reduce(
     array: xr.DataArray,
@@ -322,9 +356,11 @@ def _coarsen_reduce(
     except AttributeError as error:
         raise ValueError(f"Unsupported spatial reducer: {method!r}") from error
     if method == "sum":
-        result = reducer(skipna=True, keep_attrs=True)
-        return result.where(array.coarsen(windows, boundary="pad").count() > 0)
-    return reducer(skipna=True, keep_attrs=True)
+        result = reducer(keep_attrs=True)
+        return result.where(
+            array.coarsen(windows, boundary="pad").count() > 0
+        )
+    return reducer(keep_attrs=True)
 
 
 def add_aggregate_statistics(

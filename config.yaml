@@ -66,16 +66,16 @@ name_docs: {
       "variables": {
         "sst": "sea_surface_temperature",
         "2m_temperature": "2m_temperature",
-        "ice_temperature_layer_1": "ice_temperature_layer_1",
-        "ice_temperature_layer_2": "ice_temperature_layer_2",
-        "ice_temperature_layer_3": "ice_temperature_layer_3",
-        "ice_temperature_layer_4": "ice_temperature_layer_4",
-        "snow_depth": "snow_depth",
-        "snowfall": "snowfall",
-        "snowmelt": "snowmelt",
-        "surface_pressure": "surface_pressure",
-        "temperature_of_snow_layer": "temperature_of_snow_layer",
-        "total_precipitation": "total_precipitation"
+        "istl1": "ice_temperature_layer_1",
+        "istl2": "ice_temperature_layer_2",
+        "istl3": "ice_temperature_layer_3",
+        "istl4": "ice_temperature_layer_4",
+        "sd": "snow_depth",
+        "sf": "snowfall",
+        "smlt": "snowmelt",
+        "sp": "surface_pressure",
+        "tsn": "temperature_of_snow_layer",
+        "tp": "total_precipitation"
       },
       "additional_parameters": {},
       "temporal_sampling": ["1H"]

@@ -335,6 +335,15 @@ def test_aggregation_path_uses_reduced_product_policy(tmp_path):
         ("Year", "1YS", 2, 1),
     ]
 
+def test_declared_3h_resolution_allows_missing_samples():
+    source = _time_dataset(8, "3h").isel(
+        timestamp=[0, 1, 2, 4, 5, 6, 7]
+    )
+
+    assert infer_native_temporal_resolution(
+        source["timestamp"], "3H"
+    ) == "3H"
+
 
 @pytest.mark.parametrize("frequency, resolution", [("1h", "1H"), ("3h", "3H")])
 def test_native_subdaily_values_are_retained_as_source(
