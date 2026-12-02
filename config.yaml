@@ -44,7 +44,7 @@ container_grid:
   lon_size: 60
   lat_size: 30
 
-supported_coarseness_factors: [1, 2]
+supported_coarseness_factors: [1, 2, 4]
 
 # Values accepted by storage queries. These are separate from the ingestion
 # reducers below (aggregation methods), which describe how each scientific
@@ -173,11 +173,13 @@ frontend_titles:
   resolution: {
     "0.25": {
       "source": [0.25],
-      "coarsen-2": [0.5]
+      "coarsen-2": [0.5],
+      "coarsen-4": [1.0]
     },
     "2.5": {
       "source": [2.5],
-      "coarsen-2": [5.0]
+      "coarsen-2": [5.0],
+      "coarsen-4": [10.0]
     }
   }
 

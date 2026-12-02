@@ -47,36 +47,38 @@ def _time_dataset(periods=24, frequency="1h"):
 
 
 def test_product_policy_retains_source_and_only_coarser_products():
-    assert [
+    expected_subdaily = {
+        ("Day", 1),
+        ("Year", 1),
+        ("Source", 2),
+        ("Day", 2),
+        ("Year", 2),
+        ("Source", 4),
+        ("Day", 4),
+        ("Month", 4),
+        ("Year", 4),
+    }
+
+    assert {
         (product.time_unit, product.coarseness_factor)
         for product in product_policy("1H")
-    ] == [
-        ("Source", 1),
-        ("Day", 1),
-        ("Month", 1),
-        ("Month", 2),
-        ("Year", 1),
-        ("Year", 2),
-    ]
-    assert [
+    } == expected_subdaily
+
+    assert {
         (product.time_unit, product.coarseness_factor)
         for product in product_policy("3H")
-    ] == [
-        ("Source", 1),
-        ("Day", 1),
-        ("Month", 1),
-        ("Month", 2),
-        ("Year", 1),
-        ("Year", 2),
-    ]
-    assert [
+    } == expected_subdaily
+
+    assert {
         (product.time_unit, product.coarseness_factor)
         for product in product_policy("1MS")
-    ] == [
-        ("Source", 1),
+    } == {
+        ("Source", 2),
+        ("Source", 4),
         ("Year", 1),
         ("Year", 2),
-    ]
+        ("Year", 4),
+    }
 
 
 def test_product_policy_rejects_weekly_source_data():
@@ -327,13 +329,14 @@ def test_aggregation_path_uses_reduced_product_policy(tmp_path):
     ):
         aggregate_record(record, settings=settings)
 
-    assert calls == [
-        ("Source", "1D", 1, 366),
-        ("Month", "1MS", 1, 12),
-        ("Month", "1MS", 2, 12),
+    assert set(calls) == {
+        ("Source", "1D", 2, 366),
+        ("Source", "1D", 4, 366),
+        ("Month", "1MS", 4, 12),
         ("Year", "1YS", 1, 1),
         ("Year", "1YS", 2, 1),
-    ]
+        ("Year", "1YS", 4, 1),
+    }
 
 def test_declared_3h_resolution_allows_missing_samples():
     source = _time_dataset(8, "3h").isel(
@@ -364,11 +367,11 @@ def test_native_subdaily_values_are_retained_as_source(
         "grid_type": "rectilinear",
         "file_path": str(source),
     }
-    source_products = []
+    source_products = {}
 
     def capture(data, _record, **kwargs):
         if kwargs["time_unit"] == "Source":
-            source_products.append(data.load())
+            source_products[kwargs["coarseness_factor"]] = data.load()
         assert kwargs["time_unit"] != "Hour"
         return []
 
@@ -378,11 +381,20 @@ def test_native_subdaily_values_are_retained_as_source(
     ):
         aggregate_record(record, settings=_settings(tmp_path))
 
-    assert len(source_products) == 1
-    xr.testing.assert_equal(source_products[0]["value"], source_data["value"])
-    xr.testing.assert_equal(
-        source_products[0]["timestamp"], source_data["timestamp"]
-    )
+    assert set(source_products) == {2, 4}
+
+    for factor, product in source_products.items():
+        xr.testing.assert_equal(
+            product["timestamp"],
+            source_data["timestamp"],
+        )
+        assert product.sizes["y"] == (
+            source_data.sizes["y"] + factor - 1
+        ) // factor
+        assert product.sizes["x"] == (
+            source_data.sizes["x"] + factor - 1
+        ) // factor
+    
 
 
 def test_small_end_to_end_hierarchy_writes_product_partitions(tmp_path):
@@ -415,7 +427,7 @@ def test_small_end_to_end_hierarchy_writes_product_partitions(tmp_path):
     assert {
         (item["temporal_resolution"], item["coarseness_factor"])
         for item in records
-    } == {("Source", 1), ("Month", 1), ("Month", 2)}
+    } == {("Source", 2), ("Source", 4), ("Month", 4)}
     for item in records:
         path = tmp_path / item["relative_path"]
         assert path.is_file()

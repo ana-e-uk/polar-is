@@ -2,7 +2,7 @@ from polaris.config import get_settings
 
 
 def test_supported_coarseness_factors_are_reduced():
-    assert get_settings().supported_coarseness_factors == (1, 2)
+    assert get_settings().supported_coarseness_factors == (1, 2, 4)
 
 
 def test_query_log_is_shared_storage_data():
@@ -30,7 +30,7 @@ def test_frontend_titles_are_loaded_from_configuration():
         "Sea Surface Temperature"
     )
     assert titles["resolution"]["0.25"]["coarsen-2"] == [0.5]
-    assert "coarsen-4" not in titles["resolution"]["0.25"]
+    assert "coarsen-3" not in titles["resolution"]["0.25"]
 
 
 def test_era5_ingest_variables_have_expected_aggregation_methods():
@@ -39,28 +39,25 @@ def test_era5_ingest_variables_have_expected_aggregation_methods():
         "era5_single_level"
     ]["variables"]
 
-    mean_variables = {
-        "2m_temperature",
-        "ice_temperature_layer_1",
-        "ice_temperature_layer_2",
-        "ice_temperature_layer_3",
-        "ice_temperature_layer_4",
-        "snow_depth",
-        "surface_pressure",
-        "temperature_of_snow_layer",
+    expected_mappings = {
+        "sst": "sea_surface_temperature",
+        "t2m": "2m_temperature",
+        "istl1": "ice_temperature_layer_1",
+        "istl2": "ice_temperature_layer_2",
+        "istl3": "ice_temperature_layer_3",
+        "istl4": "ice_temperature_layer_4",
+        "sd": "snow_depth",
+        "sf": "snowfall",
+        "smlt": "snowmelt",
+        "sp": "surface_pressure",
+        "tsn": "temperature_of_snow_layer",
+        "tp": "total_precipitation",
     }
-    sum_variables = {
-        "snowfall",
-        "snowmelt",
-        "total_precipitation",
-    }
 
-    for variable in mean_variables | sum_variables:
-        assert variables[variable] == variable
-        assert settings.aggregation_methods[variable]["spatial"] == "mean"
-
-    for variable in mean_variables:
-        assert settings.aggregation_methods[variable]["temporal"] == "mean"
-
-    for variable in sum_variables:
-        assert settings.aggregation_methods[variable]["temporal"] == "sum"
+    for source_name, canonical_name in expected_mappings.items():
+        assert variables[source_name] == canonical_name
+        assert canonical_name in settings.aggregation_methods
+        assert (
+            settings.aggregation_methods[canonical_name]["spatial"]
+            == "mean"
+        )

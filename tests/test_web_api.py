@@ -162,7 +162,7 @@ def test_catalog_and_timeseries_query_boundary(tmp_path):
         client = TestClient(app)
         catalog = client.get("/api/catalog")
         assert catalog.status_code == 200
-        assert catalog.json()["coarseness_factors"] == [1, 2]
+        assert catalog.json()["coarseness_factors"] == [1, 2, 4]
         assert catalog.json()["frontend_titles"] == settings.frontend_titles
         noaa = next(
             repository
@@ -216,7 +216,10 @@ def test_catalog_and_timeseries_query_boundary(tmp_path):
             json={"query": _query(), "outputs": ["plot-json", "netcdf"]},
         )
         assert response.status_code == 202
-        body = _wait_for_job(client, response.json()["job_id"])["result"]
+        # body = _wait_for_job(client, response.json()["job_id"])["result"]
+        job = _wait_for_job(client, response.json()["job_id"])
+        assert job["status"] == "completed", job
+        body = job["result"]
         assert body["function"] == "timeseries"
         assert len(body["groups"]) == 1
         group = body["groups"][0]
@@ -305,7 +308,10 @@ def test_heatmap_query_returns_plot_ready_coordinates(tmp_path):
             },
         )
         assert response.status_code == 202
-        result = _wait_for_job(client, response.json()["job_id"])["result"]
+        job = _wait_for_job(client, response.json()["job_id"])
+        assert job["status"] == "completed", job
+        result = job["result"]
+        # result = _wait_for_job(client, response.json()["job_id"])["result"]
         data = result["groups"][0]["data"]
         assert data == {
             "kind": "heatmap",
@@ -374,7 +380,9 @@ def test_async_job_returns_plot_json_and_netcdf(tmp_path):
         )
         assert created.status_code == 202
         completed = _wait_for_job(client, created.json()["job_id"])
-        assert completed["status"] == "completed"
+        # print("JOB RESPONSE:", completed)
+        # assert completed["status"] == ""
+        assert completed["status"] == "completed", completed
         assert completed["result"]["groups"][0]["data"]["values"] == [280.0, 282.0]
         group = completed["groups"][0]
         assert client.get(group["plot_json_url"]).status_code == 200

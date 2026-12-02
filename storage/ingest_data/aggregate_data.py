@@ -84,27 +84,39 @@ class ProductSpec:
 
 
 def product_policy(native_resolution: str) -> tuple[ProductSpec, ...]:
-    """Return the complete reduced product set for one source cadence.
-
-    Source is retained only at its native spatial resolution. Temporal
-    products are strictly coarser than Source, and the factor-2 spatial product
-    is reserved for monthly and yearly data.
-    """
+    """Return the configured reduced product set."""
     native = normalize_temporal_resolution(native_resolution)
+
     if native == "1W":
         raise ValueError(
             "Weekly source data is unsupported until calendar-boundary "
             "weighting is defined"
         )
 
-    products = [ProductSpec("Source", 1)]
-    for time_unit, target in _PRODUCT_RESOLUTIONS.items():
-        if _RESOLUTION_ORDER[target] <= _RESOLUTION_ORDER[native]:
-            continue
-        products.append(ProductSpec(time_unit, 1))
-        if time_unit in {"Month", "Year"}:
-            products.append(ProductSpec(time_unit, 2))
-    return tuple(products)
+    desired = (
+        ProductSpec("Day", 1),
+        ProductSpec("Year", 1),
+        ProductSpec("Source", 2),
+        ProductSpec("Day", 2),
+        ProductSpec("Year", 2),
+        ProductSpec("Source", 4),
+        ProductSpec("Day", 4),
+        ProductSpec("Month", 4),
+        ProductSpec("Year", 4),
+    )
+
+    # Source always uses the native temporal cadence. Other products must
+    # be temporally coarser than the native data.
+    return tuple(
+        product
+        for product in desired
+        if (
+            product.time_unit == "Source"
+            or _RESOLUTION_ORDER[
+                _PRODUCT_RESOLUTIONS[product.time_unit]
+            ] > _RESOLUTION_ORDER[native]
+        )
+    )
 
 
 def combined_product_policy() -> tuple[ProductSpec, ...]:
@@ -623,7 +635,11 @@ def aggregate_record(
         for product_spec in products:
             if product_spec.time_unit == "Source":
                 target = native_resolution
-                temporal_data = native
+                temporal_data = (
+                    native_with_statistics
+                    if product_spec.coarseness_factor > 1
+                    else native
+                )
             elif is_combined and product_spec.time_unit == "Day":
                 target = native_resolution
                 temporal_data = native_with_statistics
