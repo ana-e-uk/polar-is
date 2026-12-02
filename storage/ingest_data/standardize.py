@@ -1,25 +1,10 @@
-"""
-standardize.py
+"""Standardize locally downloaded NetCDF records.
 
-IN: 
-CSV with columns
-    file_paths
-    repository
-    dataset
-    variable - the variable name in the NetCDF file
-    spatial_resolution
-    temporal_resolution
-    start_year
-    start_month
-    end_year
-    end_month
-    region
-    coordinates
-    additional_params - includes region if region is not "COORDS"
+Input: ``downloaded_data.jsonl``
 
-OUT: 
-Consolidated files with standardized units, coordinates, dimension names
-CSV with same columns as IN
+Output:
+- consolidated NetCDFs with standardized units, coordinates, dimensions, variable names, and grid topology. 
+- ``standardized_metadata.jsonl`` containing one record per input record
 """
 import pandas as pd
 import numpy as np
@@ -34,6 +19,10 @@ from typing import Any
 
 from polaris.config import get_settings
 from storage.grid_topology import add_grid_topology
+from storage.ingest_data.downloaded_manifest import (
+    consume_downloaded_records,
+    downloaded_manifest_lock,
+)
 
 # TODO: assert the scientific variable name exists in the list of variables in
 # the dataset dictionary in config.
@@ -340,10 +329,10 @@ def unique_output_path(
     )
 
 def get_standard_var_name(
-    ds: xr.Dataset, record: dict[str, Any]
+    ds: xr.Dataset, record: dict[str, Any], *, settings=None
 ) -> tuple[xr.Dataset, str]:
     """Rename a dataset's scientific variable to its configured standard name."""
-    settings = get_settings()
+    settings = settings or get_settings()
     name_in_dataset = record["variable"]
 
     try:
@@ -416,7 +405,9 @@ def write_metadata(path: Path, records: list[dict[str, Any]]) -> None:
             json.dump(record, file)
             file.write("\n")
 
-def standardize(records, tmp_dir, metadata_output) -> None:
+def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
+
+    settings = settings or get_settings()
 
     standardized_metadata = []
     source_paths = set()
@@ -441,6 +432,7 @@ def standardize(records, tmp_dir, metadata_output) -> None:
             data, standard_var_name = get_standard_var_name(
                 ds=data,
                 record=record,
+                settings=settings,
             )
 
             # Attach reusable grid geometry after rectilinear sorting.
@@ -475,10 +467,14 @@ if __name__ == "__main__":
 
     settings = get_settings()
     data_to_add = settings.downloaded_data_
-    records = read_metadata(data_to_add)
-
     tmp_dir = settings._standardized
     metadata_output = settings.standardized_data_
 
-    standardize(records, tmp_dir, metadata_output)
-    data_to_add.write_text("", encoding="utf-8")
+    with downloaded_manifest_lock(data_to_add):
+        records = read_metadata(data_to_add)
+        standardize(records, tmp_dir, metadata_output)
+        consume_downloaded_records(
+            data_to_add,
+            records,
+            manifest_locked=True,
+        )

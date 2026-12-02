@@ -1,24 +1,12 @@
-"""
-Given data of interest, 
-1. create a directory for each repository-dataset-variable request
-    2. split request by time and space if needed, depending on repo
-    3. generate API requests
-    4. request and download data
-    5. determine grid type, coordinate names for each file
-    6. save information in csv: file_paths, repository, dataset, variable,
-        spatial_resolution, temporal_resolution, start_year, start_month, end_year, 
-        end_month, region, coordinates, additional_params
-7. repeat for other requests
+"""WORK IN PROGRESS: automatic remote retrieval.
 
+Workflow: 
+1. group desired data, 
+2. split large repository requests,
+3. generate request (IN PROGRESS),
+3. download and consolidate files (IN PROGRESS),
+5. Append confirmed local records to ``downloaded_data.jsonl``. 
 
-Group the interests given by userthat overlap in time and space, and 
-split into reasonable sized requests, then call repository executors to
-create the request, make API call to remote repo, and download data. 
-Combine downloaded files together if the reasonable request size is too small
-for individual files.
-
-NOTE: interface handles having all correct inputs for each dataset, so this script
-assumes that the input is correct.
 """
 
 from dataclasses import dataclass, replace, asdict
@@ -28,6 +16,9 @@ from pathlib import Path
 import yaml
 import xarray as xr
 import json
+
+from polaris.config import get_settings
+from storage.ingest_data.downloaded_manifest import append_downloaded_record
 
 """ 
 #####################################################################################
@@ -265,51 +256,10 @@ def standardize_latitude_order(ds, lat_name="latitude"):
     return ds
 
 def combine_data(files_list: list) -> dict:
-    """
-    1. Standardize the coordinate names so each dataset that is stored has same name of coordinates
-    2. Combine data from all files in the list by time if the resulting file size will not be too big. 
-        (all data in files_list is from the same dataset and should be contiguous in time and space)
-    3. Persist the new file, delete other files, and return the name of the new file and the file attributes:
-        -   "repository", "dataset", "variable", "start_year", "start_month","end_year", "end_month",
-            "temporal_resolution", "region", "coordinates", "spatial_resolution", "additional_params",
-            "file_path"
-    """
-    # Read all data from paths in files_list using xarray
-    data = 
-
-    # Standardize dataset dimension names and dimensions longitude to 0-360, and latitude to ascending if grid is rectilinear
-    # NOTE: How can I use/combine detect_grid_type function withiin dim_names_to_standard to make it work?
-    standardized_data = data.rename(dim_names_to_standard(data.dims, data.coords))
-
-    # Use xarray to combine data in the paths stored in files_list (put all data in one new file)
-    combined_data = standardized_data.
-
-    # Save combined data file
-    file_path = generate_file_name()
-    combined_data.to_netcdf(file_path)
-
-    # Delete files that are now in combined file
-
-    # Get the file attributes and save to final_file dict
-
-    # final_file_dict = {
-    #     "repository",
-    #     "dataset",
-    #     "variable",
-    #     "start_year",
-    #     "start_month",
-    #     "end_year",
-    #     "end_month",
-    #     "temporal_resolution",
-    #     "region",
-    #     "coordinates",
-    #     "grid_type",
-    #     "spatial_resolution",
-    #     "additional_params",
-    #     "file_path",
-    # }
-
-    # return final_file_dict
+    """Combine repository downloads once remote retrieval is implemented."""
+    raise NotImplementedError(
+        "Automatic remote download consolidation is not implemented"
+    )
 
 def call_repo_executor(repository: str, dataset: str, query: dict) -> str:
     """
@@ -361,13 +311,11 @@ def append_metadata(path: Path, record: dict[str, Any]) -> None:
         "file_paths": [str(file_path) for file_path in record["file_paths"]],
     }
 
-    with path.open("a", encoding="utf-8") as file:
-        json.dump(record, file)
-        file.write("\n")
+    append_downloaded_record(path, record)
 
 def execute():
 
-    metadata_path = Path("storage/data/tmp/downloaded_data.jsonl")  #TODO: use config.py settings to get this path
+    metadata_path = get_settings().downloaded_data_
 
     append_metadata(
         metadata_path,
@@ -408,4 +356,3 @@ def OLD_execute():
         json.dump(new_data_info, f, indent=2)   # NOTE: change to csv or??
 
     # Put indexing / processing of new data in "queue" (have it start when convenient)
-    

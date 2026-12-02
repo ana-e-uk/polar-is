@@ -15,7 +15,19 @@
 
 This directory only exists in computers that have data managed by POLARIS. The CLI operates without this directory.
 
-**`downloaded_data.jsonl`** includes:
+**`data_to_manage.json`** lists the data you want to download or already have in local storage. Every request requires these fields:
+
+```text
+repository                 repository key from config.yaml
+dataset                    dataset key from config.yaml
+variable                   requested source variable name
+spatial_resolution         native spatial resolution
+temporal_resolution        declared native cadence
+additional_parameters      dataset-variant parameters, or {}
+```
+
+**`downloaded_data.jsonl`** is the confirmed local data. It has one object per line with the same metadata as `data_to_manage.json` plus `file_paths`, a nonempty list of absolute paths to one logical source dataset.
+
 ```text
 file_paths
 repository
@@ -39,6 +51,7 @@ additional parameters
 **Structure of storage/data/**
 ```text
 data/
+├── data_to_manage.json (optional)
 ├── bucket_lookup/<grid_id>.jsonl
 ├── catalogs/
 |   ├── datasets.jsonl
@@ -60,47 +73,44 @@ data/
 ```
 
 ## ingest_data/
-Data ingestion driver `ingest_data.py` has four main parts:
 
-0. Populate the `data/` directory if it does not exist.
+`ingest_data.py` is the driver for ingesting data. This driver has the following steps:
+1. **Define the `data/` directory** with empty directories that will store the catalogs, grids, and products of your data.
+        ```text
+        data/
+        ├── bucket_lookup/
+        ├── catalogs/
+        ├── products/
+        ├── tmp/
+        |   ├── downloaded/
+        |       └── downloaded_data.jsonl
+        ```
+   * Checks `storage/data` has enough storage
+   * Estimated peak ingestion size of storage is 2.5x size of raw files
+   * Use `--disk-space-multiplier VALUE` to edit this number 
+2. **Donwload data** requested in `data_to_manage.json` or check local data exists. Adds data to `download_data.jsonl` when data is confirmed to be in storage.
+   * Checks data defined in records are local and supported by code. 
+3. **Ingest the data** into POLARIS.
+   * Standardize all sources and verify one standardized file per `data_downloaded.jsonl` record.
+   * Build products, shared catalogs, grid assets, and bucket lookups.
+   * Avoid running `standardize` and `aggregate_data` separately because they don't check results, capacity, etc..
 
-1. Download/add *source* data to storage.
-    * **Method 1:** Manually add data to the storage and add its information to `downloaded_data.jsonl`.
-    * **Method 2:** Provide a `data_to_manage.json` file specifying: the repository, dataset, variable, time range, spatial range (including height or similar parameter if needed), and the expected finest resolution needed for that variable. POLAR-IS will use this to download data and populate `download_data.jsonl`.
-        * You must have access to the repositories you request data from. For example, for the Copernicus Climate Data Store, you need an API key and url in your home directory in `.cdsapirc`.
-    ```bash
-    python -m storage.ingest_data.get_remote_data
-    ```
-2. Standardize *source* files.
-    * **Dimensions are renamed** to the internal convention `timestamp, y, x` and coordinates to `latitude, longitude, projection_y, projection_x`.
-    * **Coordinates are validated**: convert longitude to [0,360), sort rectilinear latitude/longitude axes. 
-    * **Source variable names are mapped** to canonical POLAR-IS variable names in `config.yaml`.
-    * **Reusable grid topology** is added:
-        * Dataset grid is identified or defined (if new). Grids are cataloged by `catalog.py`.
-        * Bucket lookup files are computed for new grids.
     ```bash
     python -m storage.ingest_data.standardize
-    ```
-3. Build data *prducts*.
-    * **Product policy** is defined in `product_policy` function in `aggregate_data.py` and spatial/temporal aggregate methods in `config.yaml`.
-        * Currently: Source is kept at a spatial coarseness factor of 1, temporal products are strictly coarser than the source resolution. Factor 2 coarseness is computed for Month and Year. 
-    * **Spatial coarsening** is done in native projections.
-    * **Temporal aggregation** only builds temporal products coarser than the source temporal resolution.
-    * **Sufficient statistics** are used to calculate cell-area-weighted means.
-    * **Products are split** by time only: Source, Hour, and Day into monthly files; Month and Year into yearly files. 
-    ```bash
     python -m storage.ingest_data.aggregate_data
     ```
-4. OPTIONAL: Build a Combined dataset
-    * **Combine standardized datasets** steps:
-        a. aggregate to the temporal resolution if >= 75% of expected source observations are present.
-        b. regird data from (a) to the target grid using xESMP bilinear interpolation and *keep weight files to reuse*.
-        c. compute weighted mean using available sources at each cell.
-        * Currently: data is combined into a spatio-temporal resolution of 0.5 degrees, Daily (using ERA5's rectilinear grid). 
-    * **Store number of contributing datasets** for each time/cell as `source_count`.
-    ```bash
-    python -m storage.ingest_data.combine_data
-    ```
+
+
+Run with command:
+
+```bash
+.venv/bin/python -m storage.ingest_data.ingest_data
+```
+
+* For long runs, invoke the command from `tmux`, `screen`, or a scheduler. 
+* Use `--data-to-manage PATH` for a nondefault request file 
+* The driver creates `storage/data/tmp/ingest_data.lock` atomically and holds it
+through final verification. If a process is killed without releasing the lock, inspect its recorded host and process ID, confirm that it is no longer running, and only then remove the stale lock file.
 
 ## query_data/
 
