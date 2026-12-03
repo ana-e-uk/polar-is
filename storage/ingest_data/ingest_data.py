@@ -1,6 +1,8 @@
 """Validate and run the complete local POLARIS ingestion pipeline.
 
-The driver consumes source files described by ``data_to_manage.json`` and ``downloaded_data.jsonl``.
+The driver consumes local source files listed in ``downloaded_data.jsonl``.
+An optional, pathless ``data_to_manage.json`` selects the current batch; it
+does not download missing data.
 """
 
 from __future__ import annotations

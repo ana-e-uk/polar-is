@@ -15,7 +15,8 @@
 
 This directory only exists in computers that have data managed by POLARIS. The CLI operates without this directory.
 
-**`data_to_manage.json`** lists the data you want to download or already have in local storage. Every request requires these fields:
+**`data_to_manage.json`** optionally lists the data you want to download or already have in local storage. Every request requires these fields:
+
 
 ```text
 repository                 repository key from config.yaml
@@ -126,7 +127,7 @@ POLARIS query path is split into planning and execution. Planning validates the 
     * Geographic bounding box
     * Start and end time
     * Exact time unit: Source, Hour, Day, Month, or Year
-    * Exact spatial coarseness factor: 1, 2
+    * Exact spatial coarseness factor: 1, 2, or 4
     * Query function
     * Aggregation method
     * Predicate and value for filtering queries

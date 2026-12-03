@@ -733,7 +733,11 @@ def test_small_end_to_end_driver_run(tmp_path):
     )
 
     assert result["input_records"] == 1
-    assert result["new_partitions"] == 1
+    assert result["new_partitions"] == 2
+    assert result["product_counts"] == {
+        ("Source", 2): 1,
+        ("Source", 4): 1,
+    }
     assert not source.exists()
     assert not settings.downloaded_data_.read_text(encoding="utf-8")
     assert not settings.standardized_data_.read_text(encoding="utf-8")

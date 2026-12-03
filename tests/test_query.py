@@ -174,7 +174,9 @@ def test_source_filters_and_dataset_parameters_are_validated():
         "era5_single_level",
     )
     assert available_variables(result.repository, result.dataset) == (
-        "sea_surface_temperature", "sea_surface_temperature", "surface_pressure"
+        "2m_temperature",
+        "sea_surface_temperature",
+        "surface_pressure",
     )
     assert available_additional_parameters(
         result.dataset, result.repository
