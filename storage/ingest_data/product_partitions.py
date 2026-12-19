@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
-import tempfile
 
 import numpy as np
 import pandas as pd
@@ -17,17 +16,15 @@ from storage.catalog import (
     ProductIndexRecord,
     stable_128_bit_id,
 )
+from storage.hierarchy import AGGREGATION_VERSION, DAY_DEFINITION, product_policy, time_ranges
+from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
 
-
-METADATA_SCHEMA_VERSION = 3
-AGGREGATION_VERSION = 1
+METADATA_SCHEMA_VERSION = 1
 
 
 def dataset_variant_identity(record: dict) -> tuple[str, dict]:
     """Return a stable dataset-variant ID and normalized parameters."""
-    parameters = record.get(
-        "additional_parameters", record.get("additional_params")
-    ) or {}
+    parameters = record.get("additional_parameters", record.get("additional_params")) or {}
     identity = {
         "repository": record.get("repository", "unknown"),
         "dataset": record["dataset"],
@@ -44,36 +41,6 @@ def _read_jsonl(path: Path) -> list[dict]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-
-
-def _append_unique_jsonl(
-    path: Path,
-    records: list[dict],
-    identity_field: str,
-) -> None:
-    existing = _read_jsonl(path)
-    existing_ids = {item[identity_field] for item in existing}
-    additions = [
-        item for item in records if item[identity_field] not in existing_ids
-    ]
-    if not additions:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".partial",
-    )
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    try:
-        with temporary.open("w", encoding="utf-8") as file:
-            for item in [*existing, *additions]:
-                json.dump(item, file, sort_keys=True)
-                file.write("\n")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _upsert_dataset_record(path: Path, record: DatasetCatalogRecord) -> None:
@@ -97,21 +64,7 @@ def _upsert_dataset_record(path: Path, record: DatasetCatalogRecord) -> None:
     else:
         existing.append(replacement)
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".partial",
-    )
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    try:
-        with temporary.open("w", encoding="utf-8") as file:
-            for item in existing:
-                json.dump(item, file, sort_keys=True)
-                file.write("\n")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_jsonl_atomically(path, existing)
 
 
 def _time_partition_groups(
@@ -124,10 +77,7 @@ def _time_partition_groups(
         if time_unit in {"Source", "Hour", "Day"}
         else timestamps.strftime("%Y")
     )
-    return [
-        (label, np.flatnonzero(labels == label))
-        for label in dict.fromkeys(labels)
-    ]
+    return [(label, np.flatnonzero(labels == label)) for label in dict.fromkeys(labels)]
 
 
 def _chunk_encoding(data: xr.Dataset, target_bytes: int) -> dict:
@@ -162,168 +112,170 @@ def _chunk_encoding(data: xr.Dataset, target_bytes: int) -> dict:
     return encoding
 
 
-def _stored_product(
-    data: xr.Dataset,
-    variable: str,
-    time_unit: str,
-    *,
-    grid_id: str,
-    coarseness_factor: int,
-) -> xr.Dataset:
-    names = (
-        [variable]
-        if time_unit == "Source"
-        else [
-            "polaris_weighted_sum",
-            "polaris_weight_sum",
-            "polaris_min",
-            "polaris_max",
-        ]
+def write_netcdf(data, path, target_bytes=4 * 1024 * 1024):
+    """Publish only readable files, including when replacing a linked file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".partial.nc")
+    try:
+        data.to_netcdf(temporary, encoding=_chunk_encoding(data, target_bytes))
+        with xr.open_dataset(temporary) as check:
+            if check.sizes != data.sizes or set(check.data_vars) != set(data.data_vars):
+                raise ValueError(f"Incomplete NetCDF output: {path}")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def variable_metadata(record, previous, settings):
+    """Validate immutable scientific properties and extend the retention policy."""
+    fields = ("aggregation", "levels", "units", "temporal_resolution", "spatial_resolution")
+    metadata = {key: record[key] for key in fields}
+    metadata["source_temporal_resolution"] = metadata.pop("temporal_resolution")
+    metadata["aggregation_version"] = AGGREGATION_VERSION
+    metadata["day_definition"] = DAY_DEFINITION
+    native = metadata["source_temporal_resolution"]
+    levels = set(product_policy(record, native, settings))
+    if previous:
+        for key, value in metadata.items():
+            if key != "levels" and previous.get(key, value) != value:
+                raise ValueError(f"Conflicting {key} for {record['variable']}")
+        levels.update(product_policy(previous, native, settings))
+    metadata["levels"] = [level.to_dict() for level in sorted(levels)]
+    return metadata
+
+
+def register_variable(record, settings):
+    variant_id, parameters = dataset_variant_identity(record)
+    variable = record["variable"]
+    previous = None
+    for row in _read_jsonl(settings.datasets_catalog):
+        if row["dataset_variant_id"] == variant_id and variable in row["variables"]:
+            previous = row["variables"][variable]
+            break
+    metadata = variable_metadata(record, previous, settings)
+    if metadata == previous:
+        return metadata["levels"]
+    _upsert_dataset_record(
+        settings.datasets_catalog,
+        DatasetCatalogRecord(
+            variant_id,
+            record["repository"],
+            record["dataset"],
+            parameters,
+            {variable: metadata},
+            record.get("display_name"),
+        ),
     )
-    names.extend(
-        name for name in ("source_count",) if name in data and name not in names
-    )
-    missing = [name for name in names if name not in data]
-    if missing:
-        raise ValueError(f"Product is missing stored variables: {missing}")
-    result = data[names].copy()
-    for name in tuple(result.coords):
-        if name != "timestamp":
-            result = result.drop_vars(name)
-    result.attrs = {
-        "grid_id": grid_id,
-        "grid_y_start": 0,
-        "grid_x_start": 0,
-        "coarseness_factor": coarseness_factor,
-    }
-    return result
+    return metadata["levels"]
 
 
 def write_product_partitions(
-    data: xr.Dataset,
-    record: dict,
+    data,
+    record,
     *,
-    grid_id: str,
-    grid_shape: tuple[int, int],
-    time_unit: str,
-    temporal_resolution: str,
-    coarseness_factor: int,
+    grid_id,
+    grid_shape,
+    time_unit,
+    temporal_resolution,
+    coarseness_factor,
     settings=None,
-    target_chunk_bytes: int = 4 * 1024 * 1024,
-) -> list[dict]:
-    """Write monthly/yearly NetCDF partitions and append shared index rows."""
+):
+    """Upsert observations into fixed calendar partitions at a canonical offset."""
     settings = settings or get_settings()
+    variant_id, _ = dataset_variant_identity(record)
     variable = record["variable"]
-    variant_id, parameters = dataset_variant_identity(record)
-    units = data[variable].attrs.get("units") if variable in data else None
-    variable_metadata = {
-        "units": units,
-        "source_temporal_resolution": record["temporal_resolution"],
-    }
-    dataset_record = DatasetCatalogRecord(
-        dataset_variant_id=variant_id,
-        repository=record.get("repository", "unknown"),
-        dataset=record["dataset"],
-        additional_parameters=parameters,
-        variables={variable: variable_metadata},
-        display_name=record.get("display_name"),
-    )
-    _upsert_dataset_record(settings.datasets_catalog, dataset_record)
-
-    stored = _stored_product(
-        data,
-        variable,
-        time_unit,
+    y, x = record.get("grid_y_start", 0), record.get("grid_x_start", 0)
+    stored = data.drop_vars([c for c in data.coords if c != "timestamp"])
+    stored.attrs = dict(
         grid_id=grid_id,
+        grid_y_start=y,
+        grid_x_start=x,
+        aggregation=record["aggregation"],
+        aggregation_version=AGGREGATION_VERSION,
+        day_definition=DAY_DEFINITION,
+        extrema_scope="native_observations",
         coarseness_factor=coarseness_factor,
     )
-    new_records = []
-    created_paths = []
-    existing = {
-        item["partition_id"]: item for item in _read_jsonl(settings.product_index)
-    }
-    try:
-        for label, indices in _time_partition_groups(stored, time_unit):
-            partition = stored.isel(timestamp=indices)
-            time_start = timestamp_string(partition["timestamp"].values[0])
-            time_end = timestamp_string(partition["timestamp"].values[-1])
-            identity = {
-                "dataset_variant_id": variant_id,
-                "variable": variable,
-                "grid_id": grid_id,
-                "temporal_resolution": time_unit,
-                "coarseness_factor": coarseness_factor,
-                "time_start": time_start,
-                "time_end": time_end,
-            }
-            partition_id = stable_128_bit_id(identity)
-            relative_path = PurePosixPath(
-                "products",
-                variant_id,
-                variable,
-                time_unit,
-                f"coarsen_{coarseness_factor}",
-                f"{label}_{partition_id}.nc",
-            ).as_posix()
-            index_record = ProductIndexRecord(
-                partition_id=partition_id,
-                dataset_variant_id=variant_id,
-                variable=variable,
-                grid_id=grid_id,
-                temporal_resolution=time_unit,
-                coarseness_factor=coarseness_factor,
-                time_start=time_start,
-                time_end=time_end,
-                grid_y_start=0,
-                grid_y_stop=int(grid_shape[0]),
-                grid_x_start=0,
-                grid_x_stop=int(grid_shape[1]),
-                relative_path=relative_path,
-            )
-            if partition_id in existing:
-                path = settings.products_dir.parent / existing[partition_id][
-                    "relative_path"
-                ]
-                if not path.is_file():
-                    raise FileNotFoundError(
-                        f"Index points to missing partition: {path}"
-                    )
-                continue
-            output_path = settings.products_dir.parent / relative_path
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            if output_path.exists():
-                raise FileExistsError(
-                    f"Orphan product partition exists: {output_path}"
-                )
-            temporary = output_path.with_name(f".{output_path.name}.partial")
-            try:
-                partition.to_netcdf(
-                    temporary,
-                    encoding=_chunk_encoding(partition, target_chunk_bytes),
-                )
-                temporary.replace(output_path)
-            finally:
-                temporary.unlink(missing_ok=True)
-            created_paths.append(output_path)
-            new_records.append(index_record.to_dict())
-        _append_unique_jsonl(
-            settings.product_index,
-            new_records,
-            "partition_id",
+    for name in stored.data_vars:
+        if name not in (
+            "source_count",
+            "polaris_weight_sum",
+            "polaris_count",
+            "polaris_covered",
+        ):
+            stored[name].attrs = {"units": record["units"]} if record["units"] else {}
+    existing = {row["partition_id"]: row for row in _read_jsonl(settings.product_index)}
+    written = []
+    for label, indices in _time_partition_groups(stored, time_unit):
+        part = stored.isel(timestamp=indices)
+        identity = dict(
+            series_id=record["series_id"],
+            level=time_unit,
+            factor=coarseness_factor,
+            period=label,
+            version=AGGREGATION_VERSION,
         )
-    except BaseException:
-        for path in created_paths:
-            path.unlink(missing_ok=True)
-        raise
-    return new_records
-
+        pid = stable_128_bit_id(identity)
+        relative = PurePosixPath(
+            "products",
+            variant_id,
+            variable,
+            time_unit,
+            f"coarsen_{coarseness_factor}",
+            f"{label}_{pid}.nc",
+        ).as_posix()
+        path = settings.products_dir.parent / relative
+        # Source products may arrive in sub-month batches. All other outputs
+        # are complete replacements rebuilt from the corresponding support.
+        if pid in existing and time_unit in ("Source", "Hour"):
+            with xr.open_dataset(path, chunks={}) as old:
+                keep = ~old.get_index("timestamp").isin(part.timestamp.values)
+                part = xr.concat(
+                    [old.isel(timestamp=keep), part], dim="timestamp", join="exact"
+                ).sortby("timestamp")
+                # Re-encode time from the new coordinates (a first shard can
+                # have been encoded in whole days, later shards in hours).
+                part.timestamp.encoding.clear()
+                write_netcdf(part, path)
+        else:
+            write_netcdf(part, path)
+        with path.open("rb") as stream:
+            revision = hashlib.file_digest(stream, "sha256").hexdigest()
+        timestamps = part.timestamp.values
+        row = ProductIndexRecord(
+            partition_id=pid,
+            dataset_variant_id=variant_id,
+            variable=variable,
+            grid_id=grid_id,
+            temporal_resolution=time_unit,
+            coarseness_factor=coarseness_factor,
+            time_start=timestamp_string(timestamps[0]),
+            time_end=timestamp_string(timestamps[-1]),
+            grid_y_start=y,
+            grid_x_start=x,
+            grid_y_stop=y + grid_shape[0],
+            grid_x_stop=x + grid_shape[1],
+            relative_path=relative,
+            aggregation=record["aggregation"],
+            series_id=record["series_id"],
+            revision=revision,
+            size_bytes=path.stat().st_size,
+            cadence=temporal_resolution,
+            time_ranges=time_ranges(timestamps, temporal_resolution),
+            statistics=sorted(part.data_vars),
+        ).to_dict()
+        existing[pid] = row
+        written.append(row)
+    if written:
+        _write_jsonl_atomically(
+            settings.product_index, sorted(existing.values(), key=lambda r: r["partition_id"])
+        )
+    return written
 
 
 def _preserve_compression(source: xr.DataArray, target: xr.DataArray) -> None:
     """Copy compatible NetCDF compression settings to an output variable."""
-    for key in (
-        "zlib", "complevel", "shuffle", "fletcher32", "chunksizes", "contiguous"
-    ):
+    for key in ("zlib", "complevel", "shuffle", "fletcher32", "chunksizes", "contiguous"):
         target.encoding.pop(key, None)
     if not source.encoding.get("zlib", False):
         return

@@ -14,17 +14,12 @@ from storage.ingest_data.downloaded_manifest import append_downloaded_record
 def _settings(tmp_path: Path):
     root = tmp_path / "storage" / "data"
     return SimpleNamespace(
+        supported_coarseness_factors=(1, 2, 4),
         _downloaded=root / "tmp" / "downloaded",
         _standardized=root / "tmp" / "standardized",
         _query_results=root / "tmp" / "query_results",
-        downloaded_data_=root
-        / "tmp"
-        / "downloaded"
-        / "downloaded_data.jsonl",
-        standardized_data_=root
-        / "tmp"
-        / "standardized"
-        / "standardized_metadata.jsonl",
+        downloaded_data_=root / "tmp" / "downloaded" / "downloaded_data.jsonl",
+        standardized_data_=root / "tmp" / "standardized" / "standardized_metadata.jsonl",
         catalogs_dir=root / "catalogs",
         datasets_catalog=root / "catalogs" / "datasets.jsonl",
         grids_catalog=root / "catalogs" / "grids.jsonl",
@@ -43,14 +38,9 @@ def _settings(tmp_path: Path):
             "lon_size": 60,
             "lat_size": 30,
         },
-        aggregation_methods={
-            "2m_temperature": {"temporal": "mean", "spatial": "mean"}
-        },
         name_docs={
             "copernicusclimatedatastore": {
-                "era5_single_level": {
-                    "variables": {"2m_temperature": "2m_temperature"}
-                }
+                "era5_single_level": {"variables": {"2m_temperature": "2m_temperature"}}
             }
         },
     )
@@ -59,6 +49,11 @@ def _settings(tmp_path: Path):
 def _record(path: Path, *, variable: str = "2m_temperature") -> dict:
     return {
         "file_paths": [str(path)],
+        "aggregation": "average",
+        "levels": [
+            {"space": "coarsen-2", "time": "source"},
+            {"space": "coarsen-4", "time": "source"},
+        ],
         "repository": "copernicusclimatedatastore",
         "dataset": "era5_single_level",
         "variable": variable,
@@ -119,6 +114,7 @@ def _write_existing_store(settings, *, create_product: bool) -> Path:
         [
             {
                 "partition_id": partition_id,
+                "series_id": "fixture",
                 "dataset_variant_id": dataset_id,
                 "variable": "2m_temperature",
                 "grid_id": grid_id,
@@ -176,6 +172,28 @@ def _write_existing_store(settings, *, create_product: bool) -> Path:
                 "grid_x_stop": 2,
                 "schema_version": 1,
             }
+        ],
+    )
+    from storage.ingest_data.product_partitions import dataset_variant_identity
+
+    variant = driver._read_jsonl(settings.datasets_catalog)[0]
+    variant["dataset_variant_id"] = dataset_variant_identity(variant)[0]
+    _write_jsonl(settings.datasets_catalog, [variant])
+    row = driver._read_jsonl(settings.product_index)[0]
+    row["dataset_variant_id"] = variant["dataset_variant_id"]
+    _write_jsonl(settings.product_index, [row])
+    support = settings.products_dir.parent / "support" / "fixture.nc"
+    support.parent.mkdir(exist_ok=True)
+    support.touch()
+    _write_jsonl(
+        driver.support_index(settings),
+        [
+            dict(
+                variant,
+                series_id="fixture",
+                grid_id=grid_id,
+                relative_path="support/fixture.nc",
+            )
         ],
     )
     return product
@@ -337,9 +355,7 @@ def test_manifest_consumption_preserves_records_appended_after_selection(tmp_pat
     settings = _settings(tmp_path)
     driver.prep_storage(settings)
     selected_record = _record(tmp_path / "selected.nc")
-    appended_record = _record(
-        tmp_path / "appended.nc", variable="surface_pressure"
-    )
+    appended_record = _record(tmp_path / "appended.nc", variable="surface_pressure")
     _write_jsonl(settings.downloaded_data_, [selected_record])
     selected, _ = driver.select_data_to_manage(settings)
 
@@ -444,11 +460,8 @@ def test_check_data_validates_source_and_reports_bytes(tmp_path):
 
 def test_custom_settings_mapping_reaches_preflight_and_standardize(tmp_path):
     settings = _settings(tmp_path)
-    settings.name_docs["copernicusclimatedatastore"]["era5_single_level"][
-        "variables"
-    ] = {"source_temperature": "custom_temperature"}
-    settings.aggregation_methods = {
-        "custom_temperature": {"temporal": "mean", "spatial": "mean"}
+    settings.name_docs["copernicusclimatedatastore"]["era5_single_level"]["variables"] = {
+        "source_temperature": "custom_temperature"
     }
     driver.prep_storage(settings)
     source = _source_file(
@@ -493,9 +506,7 @@ def test_check_disk_capacity_accepts_boundary_and_rejects_shortfall(tmp_path):
     driver.prep_storage(settings)
 
     exact = lambda _path: SimpleNamespace(total=1000, used=750, free=250)
-    assert driver.check_disk_capacity(
-        100, settings, 2.5, disk_usage=exact
-    ) == (250, 250)
+    assert driver.check_disk_capacity(100, settings, 2.5, disk_usage=exact) == (250, 250)
 
     short = lambda _path: SimpleNamespace(total=1000, used=751, free=249)
     with pytest.raises(driver.InsufficientStorageError, match="Insufficient"):
@@ -541,9 +552,7 @@ def test_ingest_data_runs_stages_in_order(tmp_path, monkeypatch):
     monkeypatch.setattr(
         driver,
         "select_data_to_manage",
-        lambda _settings, _path, **_kwargs: (
-            calls.append("select") or ([record], [])
-        ),
+        lambda _settings, _path, **_kwargs: calls.append("select") or ([record], []),
     )
     monkeypatch.setattr(
         driver,
@@ -578,13 +587,15 @@ def test_ingest_data_runs_stages_in_order(tmp_path, monkeypatch):
     monkeypatch.setattr(
         driver,
         "verify_aggregate",
-        lambda *_args: calls.append("verify-aggregate")
-        or {
-            "partitions": 1,
-            "new_partitions": 0,
-            "product_bytes": 1,
-            "product_counts": {},
-        },
+        lambda *_args: (
+            calls.append("verify-aggregate")
+            or {
+                "partitions": 1,
+                "new_partitions": 0,
+                "product_bytes": 1,
+                "product_counts": {},
+            }
+        ),
     )
 
     result = driver.ingest_data(settings=settings)
@@ -607,9 +618,7 @@ def test_standardize_failure_keeps_manifest_and_stops(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     driver.prep_storage(settings)
     selected_record = _record(tmp_path / "selected.nc")
-    queued_record = _record(
-        tmp_path / "queued.nc", variable="surface_pressure"
-    )
+    queued_record = _record(tmp_path / "queued.nc", variable="surface_pressure")
     original_records = [selected_record, queued_record]
     _write_jsonl(settings.downloaded_data_, original_records)
 
@@ -647,9 +656,7 @@ def test_standardize_failure_keeps_manifest_and_stops(tmp_path, monkeypatch):
     assert aggregate is None
 
 
-def test_standardize_verification_failure_does_not_consume_manifest(
-    tmp_path, monkeypatch
-):
+def test_standardize_verification_failure_does_not_consume_manifest(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     driver.prep_storage(settings)
     record = _record(tmp_path / "source.nc")
@@ -671,16 +678,12 @@ def test_standardize_verification_failure_does_not_consume_manifest(
     monkeypatch.setattr(
         driver,
         "verify_standardize",
-        lambda *_args: (_ for _ in ()).throw(
-            driver.IngestionStateError("verification failed")
-        ),
+        lambda *_args: (_ for _ in ()).throw(driver.IngestionStateError("verification failed")),
     )
     monkeypatch.setattr(
         driver,
         "consume_downloaded_records",
-        lambda *_args, **_kwargs: pytest.fail(
-            "manifest consumption must not run"
-        ),
+        lambda *_args, **_kwargs: pytest.fail("manifest consumption must not run"),
     )
 
     with pytest.raises(driver.IngestionStateError, match="verification failed"):

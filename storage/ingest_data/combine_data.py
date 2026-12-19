@@ -1,4 +1,4 @@
-"""Build daily equal-weight Combined products on the canonical ERA5 grid.
+"""Combine compatible daily fields after source publication or on manual retry.
 
 The source datasets remain on their native grids until after their daily mean
 and per-cell coverage threshold have been calculated.  Spatial operators and
@@ -7,25 +7,39 @@ their grid geometry are cached independently of the source values.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 import hashlib
 import json
 import math
+from collections import defaultdict
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 
 from polaris.config import get_settings
+from storage.catalog import stable_128_bit_id
 from storage.grid_topology import (
     _axis_edges,
-    ensure_grid_catalog,
     grid_cell_area,
 )
-from storage.ingest_data.aggregate_data import infer_native_temporal_resolution
-from storage.ingest_data.standardize import unique_output_path
-
+from storage.hierarchy import product_policy, samples
+from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
+from storage.ingest_data.incremental import (
+    _save_month,
+    combination_parameters,
+    publish_calendar,
+    source_identity,
+    support_index,
+)
+from storage.ingest_data.product_partitions import (
+    _read_jsonl,
+    dataset_variant_identity,
+    register_variable,
+)
+from storage.ingest_data.publication import staged_store
 
 _EXPECTED_DAILY_SAMPLES = {"1H": 24, "3H": 8, "1D": 1}
 
@@ -156,9 +170,7 @@ def _grid_hash(grid: xr.Dataset) -> str:
         digest.update(name.encode())
         digest.update(str(values.shape).encode())
         digest.update(values.tobytes())
-    digest.update(
-        json.dumps(grid.attrs, sort_keys=True, default=str).encode()
-    )
+    digest.update(json.dumps(grid.attrs, sort_keys=True, default=str).encode())
     return digest.hexdigest()
 
 
@@ -235,9 +247,7 @@ def regrid_daily_to_target(
             **common_kwargs,
         )
     else:
-        temporary_weights = weights_path.with_name(
-            f".{weights_path.stem}.partial.nc"
-        )
+        temporary_weights = weights_path.with_name(f".{weights_path.stem}.partial.nc")
         try:
             regridder = xe.Regridder(
                 source_grid,
@@ -260,7 +270,14 @@ def regrid_daily_to_target(
             "xesmf_version": getattr(xe, "__version__", None),
         },
     )
-    remapped = regridder(values, keep_attrs=True, skipna=True, na_thres=1.0)
+    if method == "conservative":
+        # Conservative interpolation acts on densities. Missing cells add no
+        # quantity and must not inflate neighboring totals by renormalization.
+        density = values.fillna(0) / source_grid.cell_area
+        support = regridder(values.notnull().astype(float))
+        remapped = (regridder(density) * target_grid.cell_area).where(support > 0)
+    else:
+        remapped = regridder(values, keep_attrs=True, skipna=True, na_thres=1.0)
     # xESMF preserves auxiliary source coordinates. A projected source can
     # therefore leave its scalar CRS on an otherwise rectilinear target field.
     # Reconstruct the array with dimension coordinates only, then attach the
@@ -291,203 +308,271 @@ def regrid_daily_to_target(
     return result
 
 
-def _source_key(record: dict[str, Any]) -> tuple[str, str, str, str]:
-    parameters = record.get("additional_parameters", record.get("additional_params")) or {}
-    return (
-        record["repository"],
-        record["dataset"],
-        record["variable"],
-        json.dumps(parameters, sort_keys=True, separators=(",", ":")),
-    )
-
-
 def _weight_for(record: dict[str, Any], configuration: dict[str, Any]) -> float:
     key = f"{record['repository']}/{record['dataset']}"
     return float(configuration.get("weights", {}).get(key, configuration["default_weight"]))
 
 
-def _open_source_group(
-    stack: ExitStack,
-    records: list[dict[str, Any]],
-) -> xr.Dataset:
-    datasets = [stack.enter_context(xr.open_dataset(record["file_path"])) for record in records]
-    if len(datasets) == 1:
-        return datasets[0]
-    return xr.combine_by_coords(datasets, combine_attrs="override").sortby("timestamp")
+def _daily_field(row, day, settings, required):
+    with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as data:
+        stats = data.sel(timestamp=pd.Timestamp(day)).load()
+    field = stats.polaris_sum.where(stats.polaris_count >= required)
+    if row["aggregation"] == "average":
+        field = field / stats.polaris_count.where(stats.polaris_count > 0)
+    return field
 
 
-def _target_template(target: xr.Dataset) -> xr.Dataset:
-    template = xr.Dataset(
-        coords={
-            "latitude": (
-                target["latitude"].dims,
-                target["latitude"].data,
-                target["latitude"].attrs,
-            ),
-            "longitude": (
-                target["longitude"].dims,
-                target["longitude"].data,
-                target["longitude"].attrs,
-            ),
-        },
-        attrs={"polaris_grid_type": "rectilinear"},
+def _combine_day(inputs, day, settings, target, grids, regrid):
+    config = settings.combined_dataset
+    minimum = float(config["minimum_daily_coverage"])
+    if not 0 < minimum <= 1:
+        raise ValueError("minimum_daily_coverage must be in (0, 1]")
+    # Check distinct acquired labels before reading values or regridding.
+    # Scientific NaNs are evaluated separately, at each cell.
+    eligible = {}
+    for variant, tiles in inputs.items():
+        required = math.ceil(_EXPECTED_DAILY_SAMPLES[tiles[0]["temporal_resolution"]] * minimum)
+        covered = [
+            tile for tile in tiles
+            if sum(stamp.startswith(day) for stamp in tile["observations"]) >= required
+        ]
+        if covered:
+            eligible[variant] = (covered, required)
+    if len(eligible) < 2:
+        return None
+    fields, weights, footprints = [], [], []
+    for variant in sorted(eligible):
+        tiles, required = eligible[variant]
+        row = tiles[0]
+        grid_id = row["grid_id"]
+        source = grids[grid_id]
+        values = np.full((source.sizes["y"], source.sizes["x"]), np.nan)
+        footprint = np.zeros_like(values)
+        for tile in tiles:
+            y, x = tile["grid_y_start"], tile["grid_x_start"]
+            ny, nx = tile["shape"]
+            footprint[y : y + ny, x : x + nx] = 1
+            values[y : y + ny, x : x + nx] = _daily_field(tile, day, settings, required).values
+        field = xr.DataArray(values, dims=("y", "x"))
+        covered = xr.DataArray(footprint, dims=("y", "x"))
+        if source is not target:
+            method = (
+                config["regridding_method"]
+                if row["aggregation"] == "average"
+                else config["accumulated_regridding_method"]
+            )
+            # Remap the footprint independently of scientific NaNs, with the
+            # same operator, in one call. Scientific NaNs may still be covered.
+            pair = xr.concat([field, covered], dim="component")
+            pair = regrid(pair, source, target, Path(config["cache_dir"]), method)
+            field = pair.isel(component=0, drop=True)
+            covered = pair.isel(component=1, drop=True)
+        footprints.append(covered.reset_coords(drop=True) > 0)
+        fields.append(field.reset_coords(drop=True))
+        weights.append(_weight_for(row, config))
+    footprint_count = xr.concat(footprints, dim="source").sum("source")
+    if not (footprint_count >= 2).any().item():
+        return None
+    values, count = combine_daily_arrays(fields, weights)
+    return (
+        samples(values)
+        .assign(source_count=count, polaris_covered=(footprint_count > 0).astype("int32"))
+        .expand_dims(timestamp=[pd.Timestamp(day)])
     )
-    for name in ("latitude_bounds", "longitude_bounds"):
-        if name in target:
-            template[name] = target[name]
-    return template
 
 
-def build_combined_records(
-    records: list[dict[str, Any]],
-    *,
-    settings=None,
-    regrid: Callable[..., xr.DataArray] = regrid_daily_to_target,
-) -> list[dict[str, Any]]:
-    """Create standardized daily Combined files, one per configured variable."""
-    settings = settings or get_settings()
-    configuration = settings.combined_dataset
-    if not configuration.get("enabled", False) or not records:
+def _combination_groups(rows):
+    groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for row in rows:
+        if row.get("combined") or row["temporal_resolution"] not in _EXPECTED_DAILY_SAMPLES:
+            continue
+        # Domain describes the footprint. Height and other physical coordinates
+        # must agree before fields can contribute to the same output.
+        params = combination_parameters(row)
+        key = (row["variable"], json.dumps(params, sort_keys=True), row["month"])
+        variant = dataset_variant_identity(row)[0]
+        for day in sorted({stamp[:10] for stamp in row["observations"]}):
+            groups[key][day][variant].append(row)
+    return groups
+
+
+def _withdraw_periods(series, month, settings):
+    """Remove affected derived files before rebuilding a now incomplete period."""
+    keep = []
+    for product in _read_jsonl(settings.product_index):
+        prefix = month if product["temporal_resolution"] == "Day" else month[:4]
+        if product["series_id"] == series and product["time_start"].startswith(prefix):
+            (settings.products_dir.parent / product["relative_path"]).unlink()
+        else:
+            keep.append(product)
+    _write_jsonl_atomically(settings.product_index, keep)
+
+
+def _combine(settings, regrid):
+    config = settings.combined_dataset
+    if not config.get("enabled"):
         return []
-    source_records = [
-        record
-        for record in records
-        if not (
-            record.get("repository") == configuration["repository"]
-            and record.get("dataset") == configuration["dataset"]
-        )
-    ]
-    combined_source_records = [
-        record
-        for record in source_records
-        if record.get("variable") in configuration["variables"]
-    ]
-    if not combined_source_records:
+    rows = _read_jsonl(support_index(settings))
+    targets = {
+        r["grid_id"]: r
+        for r in rows
+        if r["repository"] == config["target_repository"]
+        and r["dataset"] == config["target_dataset"]
+    }
+    if not targets:
+        # The first ingested dataset need not be the target. A later batch
+        # supplying that grid will also consider the previously stored days.
         return []
-    target_records = [
-        record
-        for record in source_records
-        if record.get("repository") == configuration["target_repository"]
-        and record.get("dataset") == configuration["target_dataset"]
-    ]
-    if not target_records:
-        raise ValueError(
-            "Combined requires a standardized canonical ERA5 target-grid record"
-        )
-
-    grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
-    for record in combined_source_records:
-        grouped.setdefault(_source_key(record), []).append(record)
-
-    output_records = []
+    if len(targets) != 1:
+        raise ValueError("Combination needs one ingested canonical target grid")
+    target_id, target_row = next(iter(targets.items()))
+    groups = _combination_groups(rows)
+    policy = stable_128_bit_id({k: v for k, v in config.items() if k != "cache_dir"})
+    written = []
+    changed = {}
     with ExitStack() as stack:
-        target_data = stack.enter_context(xr.open_dataset(target_records[0]["file_path"]))
-        if target_data["latitude"].ndim != 1 or target_data["longitude"].ndim != 1:
-            raise ValueError("The Combined target ERA5 grid must be rectilinear")
-        target_template = _target_template(target_data)
-        ensure_grid_catalog(target_data, "rectilinear", settings=settings)
-
-        by_variable: dict[str, list[list[dict[str, Any]]]] = {}
-        for key, group in grouped.items():
-            by_variable.setdefault(key[2], []).append(group)
-
-        for variable, source_groups in by_variable.items():
-            remapped = []
-            weights = []
-            provenance = []
-            units_marker = object()
-            units: Any = units_marker
-            attrs = None
-            for group in source_groups:
-                source = _open_source_group(stack, group)
-                ensure_grid_catalog(
-                    source,
-                    group[0].get("grid_type"),
-                    settings=settings,
+        grids = {
+            gid: stack.enter_context(xr.open_dataset(settings.grids_dir / f"{gid}.nc"))
+            for gid in {r["grid_id"] for r in rows}
+        }
+        target = grids[target_id]
+        if target.latitude.ndim != 1 or target.longitude.ndim != 1:
+            raise ValueError("The combination target must be rectilinear")
+        for (variable, parameters, month), days in sorted(groups.items()):
+            eligible = {d: variants for d, variants in days.items() if len(variants) >= 2}
+            if not eligible:
+                continue
+            sources = [
+                tile
+                for variants in eligible.values()
+                for tiles in variants.values()
+                for tile in tiles
+            ]
+            if (
+                len({(r["units"], r["aggregation"]) for r in sources}) != 1
+                or not sources[0]["units"]
+            ):
+                raise ValueError(f"Incompatible or unknown units or aggregation for {variable}")
+            info = dict(
+                repository=config["repository"],
+                dataset=config["dataset"],
+                additional_parameters=json.loads(parameters),
+                variable=variable,
+                display_name=config["display_name"],
+                temporal_resolution="1D",
+                spatial_resolution=target_row["spatial_resolution"],
+                levels=config["levels"],
+                aggregation=sources[0]["aggregation"],
+                units=sources[0]["units"],
+                grid_id=target_id,
+                combined=True,
+                grid_y_start=0,
+                grid_x_start=0,
+                phase_seconds=0,
+                shape=[target.sizes["y"], target.sizes["x"]],
+            )
+            levels = product_policy(info, "1D", settings)
+            if any(level.time_unit not in ("Day", "Month", "Year") for level in levels):
+                raise ValueError("Combined products must use Day, Month or Year")
+            series = info["series_id"] = source_identity(info)
+            row = next(
+                (r for r in rows if r["series_id"] == series and r["month"] == month), None
+            )
+            if row is None:
+                row = dict(
+                    info,
+                    month=month,
+                    observations={},
+                    dependencies={},
+                    relative_path=f"support/{series}/{month}.nc",
                 )
-                native_resolution = infer_native_temporal_resolution(
-                    source["timestamp"], group[0]["temporal_resolution"]
-                )
-                daily = daily_mean_with_coverage(
-                    source[variable],
-                    native_resolution,
-                    float(configuration["minimum_daily_coverage"]),
-                )
-                source_units = daily.attrs.get("units")
-                if units is units_marker:
-                    units = source_units
-                    attrs = source[variable].attrs.copy()
-                elif source_units != units:
-                    raise ValueError(
-                        f"Combined {variable!r} has incompatible units: "
-                        f"{units!r} and {source_units!r}"
+            changes, withdrawn = [], []
+            for day, inputs in sorted(eligible.items()):
+                dependencies = {
+                    r["series_id"]: stable_128_bit_id(
+                        {
+                            t: digest
+                            for t, digest in r["observations"].items()
+                            if t.startswith(day)
+                        }
                     )
-                remapped.append(
-                    regrid(
-                        daily,
-                        source,
-                        target_data,
-                        Path(configuration["cache_dir"]),
-                        configuration["regridding_method"],
-                    )
+                    for tiles in inputs.values()
+                    for r in tiles
+                }
+                signature = stable_128_bit_id(
+                    dict(sources=dependencies, policy=policy, grid=target_id)
                 )
-                weights.append(_weight_for(group[0], configuration))
-                provenance.append(
-                    {
-                        "repository": group[0]["repository"],
-                        "dataset": group[0]["dataset"],
-                        "additional_parameters": group[0].get(
-                            "additional_parameters",
-                            group[0].get("additional_params"),
-                        )
-                        or {},
-                        "weight": weights[-1],
-                    }
+                stamp = pd.Timestamp(day).isoformat()
+                if row["observations"].get(stamp) == signature:
+                    continue
+                result = _combine_day(inputs, day, settings, target, grids, regrid)
+                if result is None:
+                    # A stricter threshold can disqualify an existing day.
+                    if stamp in row["observations"]:
+                        withdrawn.append(pd.Timestamp(day))
+                        del row["observations"][stamp]
+                        del row["dependencies"][day]
+                    continue
+                changes.append(result)
+                row["observations"][stamp] = signature
+                row["dependencies"][day] = dict(sources=dependencies, policy=policy)
+            if not changes and not withdrawn:
+                continue
+            if row not in rows:
+                rows.append(row)
+            changed.setdefault(series, (info, set()))[1].add(month)
+            info["levels"] = register_variable(info, settings)
+            row["levels"] = info["levels"]
+            path = settings.products_dir.parent / row["relative_path"]
+            if withdrawn:
+                _withdraw_periods(series, month, settings)
+                if not row["observations"]:
+                    rows.remove(row)
+                    path.unlink()
+                    continue
+            if path.exists():
+                with xr.open_dataset(path) as old:
+                    replaced = [item.get_index("timestamp")[0] for item in changes]
+                    keep = ~old.get_index("timestamp").isin(withdrawn + replaced)
+                    if keep.any():
+                        changes.append(old.isel(timestamp=keep).load())
+            replacement = xr.concat(changes, dim="timestamp", join="exact").sortby("timestamp")
+            _save_month(replacement, row, settings)
+        for info, months in changed.values():
+            written.extend(
+                publish_calendar(
+                    info, rows, months, target.cell_area.reset_coords(drop=True), settings
                 )
+            )
+    if changed:
+        _write_jsonl_atomically(support_index(settings), rows)
+    return list({r["partition_id"]: r for r in written}.values())
 
-            combined, source_count = combine_daily_arrays(remapped, weights)
-            combined.name = variable
-            combined.attrs = attrs or {}
-            combined.attrs.update(
-                {
-                    "polaris_combination_method": "weighted_mean",
-                    "polaris_regridding_method": configuration["regridding_method"],
-                }
-            )
-            output = target_template.copy()
-            output[variable] = combined
-            output["source_count"] = source_count
-            output["cell_area"] = grid_cell_area(target_data)
-            output.attrs.update(
-                {
-                    "title": configuration["display_name"],
-                    "polaris_combination_method": "weighted_mean",
-                    "polaris_minimum_daily_coverage": float(
-                        configuration["minimum_daily_coverage"]
-                    ),
-                    "polaris_sources": json.dumps(provenance, sort_keys=True),
-                }
-            )
-            output_path = unique_output_path(settings._standardized, unique_type="uuid")
-            output.to_netcdf(output_path)
-            timestamps = output["timestamp"]
-            output_records.append(
-                {
-                    "repository": configuration["repository"],
-                    "dataset": configuration["dataset"],
-                    "variable": variable,
-                    "spatial_resolution": target_records[0]["spatial_resolution"],
-                    "temporal_resolution": configuration["temporal_resolution"],
-                    "start_year": str(timestamps.dt.year.isel(timestamp=0).item()),
-                    "start_month": f"{timestamps.dt.month.isel(timestamp=0).item():02d}",
-                    "end_year": str(timestamps.dt.year.isel(timestamp=-1).item()),
-                    "end_month": f"{timestamps.dt.month.isel(timestamp=-1).item():02d}",
-                    "region": "COORDS",
-                    "coordinates": target_records[0].get("coordinates"),
-                    "additional_parameters": {},
-                    "grid_type": "rectilinear",
-                    "file_path": str(output_path),
-                    "combined_sources": provenance,
-                }
-            )
-    return output_records
+
+def combine_published(settings, regrid=None):
+    """Run in a separate transaction while the caller holds the writer lock."""
+    from storage.ingest_data.ingest_data import validate_existing_store
+
+    if not settings.combined_dataset.get("enabled"):
+        return []
+    with staged_store(settings) as staged:
+        written = _combine(staged, regrid or regrid_daily_to_target)
+        validate_existing_store(staged)
+    return written
+
+
+def combine_data(*, settings=None, regrid=None):
+    """Manual retry without reingesting any sources."""
+    from storage.ingest_data.ingest_data import (
+        _ingestion_lock,
+        prep_storage,
+    )
+
+    settings = settings or get_settings()
+    with _ingestion_lock(settings):
+        prep_storage(settings)
+        return combine_published(settings, regrid)
+
+
+if __name__ == "__main__":
+    print(f"Published {len(combine_data())} combined partitions")

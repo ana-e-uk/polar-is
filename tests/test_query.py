@@ -175,8 +175,10 @@ def test_source_filters_and_dataset_parameters_are_validated():
     )
     assert available_variables(result.repository, result.dataset) == (
         "2m_temperature",
+        "pressure",
         "sea_surface_temperature",
         "surface_pressure",
+        "temperature",
     )
     assert available_additional_parameters(
         result.dataset, result.repository

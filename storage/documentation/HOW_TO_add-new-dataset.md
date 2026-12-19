@@ -1,66 +1,15 @@
-# Adding New Dataset
-How to add an additional dataset of a currently supported repository to polar-is/storage.
+# Add a dataset
 
-For repository **remoterepo**, add a new dataset **new_dataset**:
-
-1. Add the dataset to the **`DATASET EXECUTORS`** imports and dictionary at the top of `../repo__remoterepo/executor.py`
-
-```python
-"""
-#####################################################################################
-DATASET EXECUTORS
-"""
-#
-# Imports
-#
-from datasets import era5_single_level
-from datasets import carra_height
-from datasets import new_dataset
-
-#
-# Dictionary
-#
-DATASETS = {
-    "ERA5_SINGLE": era5_single_level,
-    "CARRA_HEIGHT": carra_height,
-    "NEW_DATASET": new_dataset,
-}
-"""
-#####################################################################################
-DATASET EXECUTORS
-"""
-```
-
-2. Create a new file with the dataset name in the `datasets` folder, e.g.:
-
-```bash
-vim ~/polar-is/storage/polaris-initialize/repo__remoterepo/datasets/new_dataset.py
-```
-
-3. `new_dataset.py` file will have a function that builds the dataset-specific part of the request. This function must be called **`build_request`** in order for the executor script to be able to call this function for all dataset scripts.
-
-```python
-def build_request(query: DataRow) -> dict[str, Any]:
-        request = {...
-        }
-
-        return request
-```
-
-4. Add a new key-value pair to the **"remoterepo"** dictionary in the `grids` dictionary in `config.yaml`. For this example, we would add `"new_dataset": "regular-lat-lon"`, assuming the grid/projection that **new_dataset** is a regular latitude-longitude grid.
-
-```python
-grids: {
-  "copernicusclimatedatastore": {
-    "era5_single_level": "regular-lat-lon",
-    "carra_heigth": "lambert-conformal",
-  },
-    ...
-  }
-  "remoterepo": {
-    "new_dataset": "regular-lat-lon",       # <-- ADDED new_dataset GRID NAME
-  }
-}
-```
-
-5. Test the new repository.
+1. Register the repository and dataset in `config.yaml` under `name_docs`. Set the
+   grid definition, native cadences, physical variant parameters and mapping
+   from source field names to canonical scientific variables. Use different
+   names or parameters for different measurement heights.
+2. For local NetCDF input, follow the [v1 ingestion guide](../README.md).
+   Specify the classification and selected pairs for each managed variable.
+3. For remote retrieval, add a dataset module next to
+   [era5_single_level.py](../ingest_data/get_remote_data/repo_copernicusclimatedatastore/datasets/era5_single_level.py)
+   and register it in the provider's `DATASETS` mapping. Its `build_requests`
+   yields collection names and provider parameters for inclusive dates. Check
+   the native grid, cadence, coordinate conventions and allowed variables.
+4. Verify the returned field, grid, time coverage and conversion before queuing
+   a download. Include mocked retrieval and incremental equivalence tests.

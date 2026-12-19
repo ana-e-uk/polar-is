@@ -33,7 +33,13 @@ combined_dataset:
   minimum_daily_coverage: 0.75
   regridding_method: bilinear
   cache_dir: storage/data/regridding
-  variables: [sea_surface_temperature]
+  accumulated_regridding_method: conservative
+  levels:
+    - {space: source, time: day}
+    - {space: source, time: month}
+    - {space: coarsen-2, time: month}
+    - {space: source, time: year}
+    - {space: coarsen-2, time: year}
   default_weight: 1.0
   weights: {}
 
@@ -46,9 +52,7 @@ container_grid:
 
 supported_coarseness_factors: [1, 2, 4]
 
-# Values accepted by storage queries. These are separate from the ingestion
-# reducers below (aggregation methods), which describe how each scientific
-# variable is coarsened.
+# Query operations are independent of the managed variable aggregation.
 supported_query_functions: [timeseries, heatmap, find-time, find-area, get-data]
 function_aggregation_methods: [mean, min, max]
 
@@ -101,6 +105,8 @@ name_docs: {
         "units": "km"
       },
       "variables": {
+        "t": "temperature", "temperature": "temperature",
+        "pres": "pressure", "pressure": "pressure",
         "sst": "sea_surface_temperature",
         "t2m": "2m_temperature",
         "sp": "surface_pressure"
@@ -152,9 +158,7 @@ name_docs: {
         "resolution": [0.25],
         "units": "degrees"
       },
-      "variables": {
-        "sea_surface_temperature": "sea_surface_temperature"
-      },
+      "variables": {},
       "additional_parameters": {},
       "temporal_sampling": ["1D"]
     }
@@ -194,45 +198,3 @@ frontend_titles:
       "coarsen-4": [10.0]
     }
   }
-
-# Ingestion reducers describing how each scientific variable is coarsened.
-aggregation_methods:
-  sea_surface_temperature:
-    temporal: mean
-    spatial: mean
-  2m_temperature:
-    temporal: mean
-    spatial: mean
-  ice_temperature_layer_1:
-    temporal: mean
-    spatial: mean
-  ice_temperature_layer_2:
-    temporal: mean
-    spatial: mean
-  ice_temperature_layer_3:
-    temporal: mean
-    spatial: mean
-  ice_temperature_layer_4:
-    temporal: mean
-    spatial: mean
-  snow_depth:
-    temporal: mean
-    spatial: mean
-  snowfall:
-    temporal: sum
-    spatial: mean
-  snowmelt:
-    temporal: sum
-    spatial: mean
-  surface_pressure:
-    temporal: mean
-    spatial: mean
-  temperature_of_snow_layer:
-    temporal: mean
-    spatial: mean
-  total_precipitation:
-    temporal: sum
-    spatial: mean
-  precipitation:
-    temporal: sum
-    spatial: mean

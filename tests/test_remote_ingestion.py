@@ -1,0 +1,243 @@
+"""Exercise the provider boundary without credentials or network calls."""
+
+import json
+from unittest.mock import Mock
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+from test_ingest_data import _settings, _write_jsonl
+
+from polaris.config import get_settings
+from storage.ingest_data.get_remote_data.get_remote_data import (
+    plan_requests,
+    retrieve_requests,
+)
+from storage.ingest_data.ingest_data import ingest_data, prep_storage
+from storage.ingest_data.product_partitions import _read_jsonl
+
+
+def remote(**updates):
+    record = dict(
+        repository="copernicusclimatedatastore",
+        dataset="era5_single_level",
+        variable="t2m",
+        temporal_resolution="1H",
+        spatial_resolution=0.25,
+        aggregation="average",
+        levels=[{"space": "coarsen-2", "time": "day"}],
+        additional_parameters={},
+        remote=dict(start="2020-02-29", end="2020-03-01", coordinates=[10, 10.25, 20, 20.25]),
+    )
+    return {**record, **updates}
+
+
+def test_provider_calendar_seam_footprint_and_carra():
+    settings = get_settings()
+    record = remote()
+    record["remote"]["coordinates"] = [-0.25, 0.25, 20, 20.25]
+    planned = plan_requests(record, settings)
+    assert len(planned) == 4
+    assert [p.parameters["day"] for p in planned] == [["29"], ["29"], ["01"], ["01"]]
+    assert planned[0].parameters["area"] == [20.75, 0, 20, 0.75]
+    assert planned[1].parameters["area"] == [20.75, 359, 20, 359.75]
+    assert planned[0].parameters["variable"] == ["2m_temperature"]
+    request = remote(
+        dataset="carra_height",
+        variable="t",
+        temporal_resolution="3H",
+        spatial_resolution=2.5,
+        additional_parameters={"height": "15m", "region": "west"},
+        remote={"start": "2020-12-31", "end": "2021-01-01"},
+    )
+    first, second = plan_requests(request, settings)
+    assert first.collection == "reanalysis-carra-height-levels"
+    assert first.parameters["height_level"] == ["15_m"]
+    assert first.parameters["domain"] == "west_domain"
+    assert first.parameters["variable"] == ["temperature"]
+    assert len(first.parameters["time"]) == 8
+    assert second.parameters["year"] == ["2021"]
+    with pytest.raises(ValueError, match="adapter"):
+        plan_requests(remote(repository="noaancei"), settings)
+    with pytest.raises(ValueError, match="parameter"):
+        plan_requests(dict(request, additional_parameters={}), settings)
+
+
+class FakeCDS:
+    def __init__(self, fail_at=None, incomplete=False):
+        self.calls = []
+        self.fail_at = fail_at
+        self.incomplete = incomplete
+
+    def retrieve(self, collection, params):
+        self.calls.append((collection, params))
+        if len(self.calls) == self.fail_at:
+            raise RuntimeError("download interrupted")
+        start = "-".join(params[k][0] for k in ("year", "month", "day"))
+        hours = 23 if self.incomplete else 24
+        times = pd.date_range(start, periods=hours, freq="h")
+        ds = xr.Dataset(
+            {
+                "t2m": (
+                    ("valid_time", "latitude", "longitude"),
+                    np.ones((hours, 4, 4)),
+                    {"units": "K"},
+                )
+            },
+            coords={
+                "valid_time": times,
+                "latitude": np.arange(20.75, 19.99, -0.25),
+                "longitude": np.arange(10.0, 11.0, 0.25),
+            },
+        )
+        return Mock(download=ds.to_netcdf)
+
+
+def test_remote_first_ingestion_and_idempotent_retry_after_interruption(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.name_docs = get_settings().name_docs
+    record = remote()
+    request = tmp_path / "requests.json"
+    request.write_text(json.dumps([record, record]))
+    client = FakeCDS(fail_at=2)
+    monkeypatch.setitem(__import__("sys").modules, "cdsapi", Mock(Client=lambda: client))
+    with pytest.raises(RuntimeError, match="interrupted"):
+        ingest_data(settings=settings, data_to_manage=request)
+    queued = _read_jsonl(settings.downloaded_data_)
+    assert len(queued) == 1
+    unrelated = dict(queued[0], request_id="other", file_paths=[str(tmp_path / "other.nc")])
+    _write_jsonl(settings.downloaded_data_, queued + [unrelated])
+    result = ingest_data(settings=settings, data_to_manage=request)
+    assert result["input_records"] == 2
+    assert len(client.calls) == 3
+    assert _read_jsonl(settings.downloaded_data_) == [unrelated]
+    index = _read_jsonl(settings.product_index)
+    assert len(index) == 2
+    assert len({row["grid_id"] for row in index}) == 1
+    assert all(r["grid_y_start"] == 440 and r["grid_x_start"] == 40 for r in index)
+    assert all(r["grid_y_stop"] == 444 and r["grid_x_stop"] == 44 for r in index)
+
+
+def test_incomplete_download_is_never_queued(tmp_path):
+    settings = _settings(tmp_path)
+    settings.name_docs = get_settings().name_docs
+    prep_storage(settings)
+    with pytest.raises(ValueError, match="Incomplete time coverage"):
+        retrieve_requests([remote()], settings, client=FakeCDS(incomplete=True))
+    assert _read_jsonl(settings.downloaded_data_) == []
+    assert not list(settings._downloaded.glob("*.nc"))
+
+
+def test_missing_global_era5_coverage_is_not_queued(tmp_path):
+    settings = _settings(tmp_path)
+    settings.name_docs = get_settings().name_docs
+    prep_storage(settings)
+    record = remote(remote={"start": "2020-02-29", "end": "2020-02-29"})
+    with pytest.raises(ValueError, match="Incomplete latitude coverage"):
+        retrieve_requests([record], settings, client=FakeCDS())
+    assert not _read_jsonl(settings.downloaded_data_)
+
+
+def test_carra_grib_analysis_handoff(tmp_path, monkeypatch):
+    """The GRIB decoder boundary is mocked, the NetCDF pipeline runs in full."""
+    settings = _settings(tmp_path)
+    settings.name_docs = get_settings().name_docs
+    request = remote(
+        dataset="carra_height",
+        variable="temperature",
+        temporal_resolution="3H",
+        spatial_resolution=2.5,
+        additional_parameters={"height": "15m", "region": "west"},
+        remote={"start": "2020-02-29", "end": "2020-02-29"},
+    )
+    times = pd.date_range("2020-02-29", periods=8, freq="3h")
+    attrs = {
+        "units": "K",
+        "GRIB_gridType": "lambert",
+        "GRIB_Latin1InDegrees": 80.0,
+        "GRIB_Latin2InDegrees": 80.0,
+        "GRIB_LoVInDegrees": 326.0,
+        "GRIB_LaDInDegrees": 80.0,
+        "GRIB_DxInMetres": 2500.0,
+        "GRIB_DyInMetres": 2500.0,
+        "GRIB_iScansNegatively": 0,
+        "GRIB_jScansPositively": 1,
+        "GRIB_latitudeOfFirstGridPointInDegrees": 70.135,
+        "GRIB_longitudeOfFirstGridPointInDegrees": 340.592,
+    }
+    source = xr.Dataset(
+        {"t": (("time", "y", "x"), np.full((8, 2, 2), 270.0), attrs)},
+        coords={
+            "time": times,
+            "valid_time": ("time", times),
+            "latitude": (("y", "x"), np.full((2, 2), 70.135)),
+            "longitude": (("y", "x"), np.full((2, 2), 340.592)),
+            "heightAboveGround": 15.0,
+        },
+    )
+    opener = xr.open_dataset
+
+    def open_raw(path, **options):
+        if options.get("engine") == "cfgrib":
+            return source
+        return opener(path, **options)
+
+    monkeypatch.setattr(xr, "open_dataset", open_raw)
+    monkeypatch.setitem(__import__("sys").modules, "cdsapi", Mock())
+    path = tmp_path / "carra.json"
+    path.write_text(json.dumps(request))
+    assert ingest_data(settings=settings, data_to_manage=path)["new_partitions"] == 1
+    assert _read_jsonl(settings.grids_catalog)[0]["grid_type"] == "projected"
+    assert _read_jsonl(settings.product_index)[0]["variable"] == "temperature"
+
+
+def test_shifted_era5_download_extends_policy_and_preserves_daily_totals(tmp_path, monkeypatch):
+    """Expand an already ingested day, with one 4x4 block in common."""
+    settings = _settings(tmp_path)
+    settings.name_docs = get_settings().name_docs
+    request = tmp_path / "requests.json"
+    client = Mock()
+
+    def retrieve(collection, params):
+        north, west, south, east = params["area"]
+        latitude = np.arange(north, south - 0.01, -0.25)
+        longitude = np.arange(west, east + 0.01, 0.25)
+        timestamps = pd.date_range("2020-01-01", periods=24, freq="h")
+        assert params["time"] == [f"{hour:02d}:00" for hour in range(24)]
+        assert params["variable"] == ["total_precipitation"]
+        data = xr.Dataset(
+            {"tp": (("valid_time", "latitude", "longitude"),
+                    np.ones((24, len(latitude), len(longitude))), {"units": "m"})},
+            coords={"valid_time": timestamps, "latitude": latitude, "longitude": longitude},
+        )
+        return Mock(download=data.to_netcdf)
+
+    client.retrieve.side_effect = retrieve
+    monkeypatch.setitem(__import__("sys").modules, "cdsapi", Mock(Client=lambda: client))
+    day = {"space": "source", "time": "day"}
+    hour = {"space": "source", "time": "hour"}
+    for west, levels in [(10, [day]), (11, [hour, day])]:
+        selection = dict(start="2020-01-01", end="2020-01-01",
+                         coordinates=[west, west + 1.25, 20, 20.25])
+        request.write_text(json.dumps([
+            remote(remote=selection, variable="tp", aggregation="accumulated", levels=[level])
+            for level in levels
+        ]))
+        ingest_data(settings=settings, data_to_manage=request)
+    assert client.retrieve.call_count == 2
+    rows = _read_jsonl(settings.product_index)
+    assert _read_jsonl(settings.datasets_catalog)[0]["variables"]["total_precipitation"][
+        "levels"
+    ] == [day, hour]
+    assert {(r["grid_x_start"], r["grid_x_stop"], r["temporal_resolution"]) for r in rows} == {
+        (40, 44, "Day"), (44, 48, "Day"), (48, 52, "Day"),
+        (44, 48, "Hour"), (48, 52, "Hour"),
+    }
+    for row in rows:
+        with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as product:
+            if row["temporal_resolution"] == "Day":
+                np.testing.assert_allclose(product.polaris_sum, 24)
+            else:
+                assert product.sizes["timestamp"] == 24
+                np.testing.assert_allclose(product.total_precipitation, 1)

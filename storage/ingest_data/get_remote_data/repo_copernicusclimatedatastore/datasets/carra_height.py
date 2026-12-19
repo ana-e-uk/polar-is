@@ -1,23 +1,21 @@
-from storage.ingest_data.get_remote_data.get_remote_data import DataRow
-from storage.ingest_data.get_remote_data.repo_copernicusclimatedatastore.executor import requested_years, requested_months
-from typing import Any
+"""CARRA analysis on height levels. Each download covers one complete domain."""
 
-def build_request(query: DataRow) -> dict[str, Any]:
-    additional_params = query.additional_params or {}
 
-    request = {
-        "domain": additional_params.get("domain"),
-        "variable": query.variable,
-        "height_level": additional_params.get("height_level"),
-        "product_type": additional_params.get("product_type"),
-        "time": [f"{i:02d}" for i in range(24)],
-        "year": requested_years(query),
-        "month": requested_months(query),
-        "day": [f"{day:02d}" for day in range(1, 32)], 
-        "data_format": "unarchived"
-    }
-
-    if additional_params.get("leadtime_hour"):
-        request["leadtime_hour"] = additional_params.get("leadtime_hour")
-
-    return request
+def build_requests(record, variable, dates, settings):
+    if record["temporal_resolution"] != "3H" or variable not in ("temperature", "pressure"):
+        raise ValueError("CARRA height downloads support 3H temperature or pressure")
+    if "coordinates" in record["remote"]:
+        raise ValueError("CARRA height requests require a full region, omit coordinates")
+    params = record["additional_parameters"]
+    yield (
+        "reanalysis-carra-height-levels",
+        dict(
+            dates,
+            domain=f"{params['region']}_domain",
+            height_level=[params["height"].replace("m", "_m")],
+            product_type="analysis",
+            variable=[variable],
+            data_format="grib",
+            time=[f"{h:02d}:00" for h in range(0, 24, 3)],
+        ),
+    )

@@ -101,25 +101,20 @@ Create a copy of POLARIS to manage the data in your local storage.
     .venv/bin/python -m pip check
     ```
 
-2. Create `storage/data/data_to_manage.json`. This file lists the data you want to download or already have in local storage. 
+2. Prepare a management policy and local manifest or Copernicus request using the
+   [v1 ingestion guide](storage/README.md). Start with a fresh storage root. The driver
+   creates the configured directories. Existing stores from earlier layouts must
+   be kept separate.
+3. Run the ingestion driver with your own input paths.
 
+   ```bash
+   .venv/bin/python -m storage.ingest_data.ingest_data --data-to-manage ./data_to_manage.json --downloaded-manifest ./local.jsonl
+   ```
 
-3. Check the initial parameters to tailor POLARIS to your data and storage.
-    | Main files with system parameters | Contents |
-    |---|---|
-    | `config.yaml`, loaded by `polaris/config.py` | * Dataset definitions <br>* Variable mappings<br>* Interface-facing titles for variables, repos, etc.<br>* Reducers<br>* Limits<br>* Combined policy |
-    | `aggregate_data.py` | * Temporal/spatial product policy |
-    | `api/interface/frontend/src` | * Web controls and layout |
-    | `api/interface/frontend/app.py` | * API routes and authentication |
-    | `storage/bucket_lookup.py` | * Buckets to grids mapping |
-    | `storage/catalog.py` | * Grid catalog definitions |
-    | `storage/space_containers.py` | * Bucket definitions |
-
-4. Run `ingest_data.py`. This will:
-    * Create the `data/` directory,
-    * Download `data_to_manage.json` data or check local data exists.
-    * Ingest data into POLARIS
-    
+4. After a successful ingestion, Polaris automatically combines compatible
+   overlapping sources on the configured target grid. See the
+   [combination guide](storage/README.md#automatic-combination) for coverage
+   rules and how to retry this step independently.
 
 Like the POLARIS you can access online or through a CLI, a local POLARIS will:
 - Pre-compute coarser spatial and temporal resolutions to speed-up common queries like heatmaps, timeseries, and filter queries. 

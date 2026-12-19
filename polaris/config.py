@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -36,12 +37,26 @@ class Settings:
     # dictionaries
     name_docs: dict
     frontend_titles: dict
-    aggregation_methods: dict
+
 
 @lru_cache
 def get_settings() -> Settings:
     with CONFIG_FILE.open() as file:
         raw = yaml.safe_load(file)
+
+    # Combined accepts any canonical variable. Actual contributors are
+    # discovered from the ingested series, independently of these aliases.
+    combined = raw.get("combined_dataset", {})
+    if combined.get("enabled"):
+        names = raw["name_docs"]
+        definition = names[combined["repository"]][combined["dataset"]]
+        definition["variables"] = {
+            name: name
+            for datasets in names.values()
+            for entry in datasets.values()
+            if entry is not definition
+            for name in entry["variables"].values()
+        }
 
     return Settings(
         _initialize=PROJECT_ROOT / raw["initialize_dir"],
@@ -63,19 +78,14 @@ def get_settings() -> Settings:
         combined_dataset={
             **raw.get("combined_dataset", {}),
             "cache_dir": PROJECT_ROOT
-            / raw.get("combined_dataset", {}).get(
-                "cache_dir", "storage/data/regridding"
-            ),
+            / raw.get("combined_dataset", {}).get("cache_dir", "storage/data/regridding"),
         },
         container_grid=raw["container_grid"],
         supported_coarseness_factors=tuple(
             int(value) for value in raw["supported_coarseness_factors"]
         ),
         supported_query_functions=tuple(raw["supported_query_functions"]),
-        function_aggregation_methods=tuple(
-            raw["function_aggregation_methods"]
-        ),
+        function_aggregation_methods=tuple(raw["function_aggregation_methods"]),
         name_docs=raw.get("name_docs", {}),
         frontend_titles=raw.get("frontend_titles", {}),
-        aggregation_methods=raw["aggregation_methods"],
     )

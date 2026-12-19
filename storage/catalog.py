@@ -7,7 +7,7 @@ retain the same ``grid_id``.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -136,6 +136,16 @@ class ProductIndexRecord(JsonRecord):
     grid_x_stop: int
     relative_path: str
     schema_version: int = CATALOG_SCHEMA_VERSION
+
+    aggregation_version: int = 1
+    aggregation: str = ""
+    cadence: str = ""
+    time_ranges: list[list[str]] = field(default_factory=list)
+    statistics: list[str] = field(default_factory=list)
+    revision: str = ""
+    size_bytes: int = 0
+    series_id: str = ""
+    stale: bool = False
 
     def __post_init__(self) -> None:
         _require_128_bit_id("partition_id", self.partition_id)

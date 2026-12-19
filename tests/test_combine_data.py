@@ -5,14 +5,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from storage.grid_topology import add_rectilinear_bounds
 from storage.ingest_data.combine_data import (
-    build_combined_records,
     combine_daily_arrays,
     daily_mean_with_coverage,
     regrid_daily_to_target,
     xesmf_grid,
 )
-from storage.grid_topology import add_rectilinear_bounds
 
 
 def _field(timestamps, value, *, missing=()):
@@ -28,9 +27,7 @@ def _field(timestamps, value, *, missing=()):
 
 
 def _rectilinear_dataset(timestamps, value, *, missing=()):
-    data = _field(timestamps, value, missing=missing).to_dataset(
-        name="sea_surface_temperature"
-    )
+    data = _field(timestamps, value, missing=missing).to_dataset(name="sea_surface_temperature")
     data = data.assign_coords(
         latitude=("y", [0.0, 0.25], {"standard_name": "latitude"}),
         longitude=("x", [0.0, 0.25], {"standard_name": "longitude"}),
@@ -72,28 +69,6 @@ def test_equal_weight_combination_uses_every_available_value():
     np.testing.assert_array_equal(source_count.values[:, 0, 0], [2, 1])
 
 
-def test_combined_builder_ignores_batch_without_configured_variable():
-    settings = SimpleNamespace(
-        combined_dataset={
-            "enabled": True,
-            "repository": "polaris",
-            "dataset": "combined",
-            "target_repository": "copernicusclimatedatastore",
-            "target_dataset": "era5_single_level",
-            "variables": ["sea_surface_temperature"],
-        }
-    )
-    records = [
-        {
-            "repository": "other",
-            "dataset": "temperature",
-            "variable": "2m_temperature",
-        }
-    ]
-
-    assert build_combined_records(records, settings=settings) == []
-
-
 def test_rectilinear_grid_asset_retains_bounds_and_cell_area():
     data = _rectilinear_dataset(pd.date_range("2020-01-01", periods=1), 1.0)
 
@@ -127,9 +102,7 @@ def test_regrid_operator_and_grid_assets_are_reused(tmp_path, monkeypatch):
             )
 
     fake_xesmf = SimpleNamespace(Regridder=FakeRegridder, __version__="test")
-    monkeypatch.setattr(
-        "storage.ingest_data.combine_data._load_xesmf", lambda: fake_xesmf
-    )
+    monkeypatch.setattr("storage.ingest_data.combine_data._load_xesmf", lambda: fake_xesmf)
 
     for _ in range(2):
         result = regrid_daily_to_target(
@@ -147,85 +120,3 @@ def test_regrid_operator_and_grid_assets_are_reused(tmp_path, monkeypatch):
     assert not (tmp_path / "grids").exists()
     assert len(list((tmp_path / "weights").glob("*.nc"))) == 1
     assert len(list((tmp_path / "weights").glob("*.json"))) == 1
-
-
-def test_build_combined_daily_record_for_existing_era5_grid(tmp_path):
-    era_path = tmp_path / "era.nc"
-    whoi_path = tmp_path / "whoi.nc"
-    era = _rectilinear_dataset(
-        pd.date_range("2020-01-01", periods=24, freq="1h"), 2.0
-    )
-    whoi = _rectilinear_dataset(
-        pd.date_range("2020-01-01", periods=8, freq="3h"),
-        4.0,
-        missing=[(0, 1, 1), (1, 1, 1), (2, 1, 1)],
-    )
-    era.to_netcdf(era_path)
-    whoi.to_netcdf(whoi_path)
-    records = [
-        {
-            "repository": "copernicusclimatedatastore",
-            "dataset": "era5_single_level",
-            "variable": "sea_surface_temperature",
-            "spatial_resolution": 0.25,
-            "temporal_resolution": "1H",
-            "coordinates": [0, 0.25, 0, 0.25],
-            "file_path": str(era_path),
-        },
-        {
-            "repository": "noaancei",
-            "dataset": "whoi_cdr",
-            "variable": "sea_surface_temperature",
-            "spatial_resolution": 0.25,
-            "temporal_resolution": "3H",
-            "coordinates": [0, 0.25, 0, 0.25],
-            "file_path": str(whoi_path),
-        },
-    ]
-    settings = SimpleNamespace(
-        _standardized=tmp_path / "standardized",
-        grids_dir=tmp_path / "catalogs" / "grids",
-        grids_catalog=tmp_path / "catalogs" / "grids.jsonl",
-        combined_dataset={
-            "enabled": True,
-            "repository": "polaris",
-            "dataset": "combined",
-            "display_name": "Combined — weighted mean of available datasets",
-            "target_repository": "copernicusclimatedatastore",
-            "target_dataset": "era5_single_level",
-            "temporal_resolution": "1D",
-            "minimum_daily_coverage": 0.75,
-            "regridding_method": "bilinear",
-            "cache_dir": tmp_path / "cache",
-            "variables": ["sea_surface_temperature"],
-            "default_weight": 1.0,
-            "weights": {},
-        },
-    )
-
-    def identity_regrid(values, source, target, cache_dir, method):
-        return values.assign_coords(
-            latitude=target["latitude"], longitude=target["longitude"]
-        )
-
-    output_records = build_combined_records(
-        records, settings=settings, regrid=identity_regrid
-    )
-
-    assert len(output_records) == 1
-    record = output_records[0]
-    assert record["repository"] == "polaris"
-    assert record["dataset"] == "combined"
-    assert record["temporal_resolution"] == "1D"
-    with xr.open_dataset(record["file_path"]) as combined:
-        np.testing.assert_allclose(
-            combined["sea_surface_temperature"].isel(timestamp=0, y=0, x=0),
-            3.0,
-        )
-        assert combined["source_count"].isel(timestamp=0, y=0, x=0).item() == 2
-        # WHOI has only five valid samples in this cell, so ERA5 remains alone.
-        assert combined["sea_surface_temperature"].isel(
-            timestamp=0, y=1, x=1
-        ).item() == 2.0
-        assert combined["source_count"].isel(timestamp=0, y=1, x=1).item() == 1
-        assert combined["cell_area"].attrs["units"] == "m2"

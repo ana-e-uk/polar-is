@@ -33,7 +33,7 @@ def test_frontend_titles_are_loaded_from_configuration():
     assert "coarsen-3" not in titles["resolution"]["0.25"]
 
 
-def test_era5_ingest_variables_have_expected_aggregation_methods():
+def test_era5_ingest_variables_have_expected_mappings():
     settings = get_settings()
     variables = settings.name_docs["copernicusclimatedatastore"][
         "era5_single_level"
@@ -56,8 +56,3 @@ def test_era5_ingest_variables_have_expected_aggregation_methods():
 
     for source_name, canonical_name in expected_mappings.items():
         assert variables[source_name] == canonical_name
-        assert canonical_name in settings.aggregation_methods
-        assert (
-            settings.aggregation_methods[canonical_name]["spatial"]
-            == "mean"
-        )

@@ -24,20 +24,30 @@ from storage.ingest_data.downloaded_manifest import (
     downloaded_manifest_lock,
 )
 
-# TODO: assert the scientific variable name exists in the list of variables in
-# the dataset dictionary in config.
-
-
-def open_files(file_paths: list[str]) -> xr.Dataset:
+def open_files(file_paths: list[str], *, variable: str) -> xr.Dataset:
     """Open and combine NetCDF files.
 
     Files are combined using their coordinates by concatenating
     adjacent time ranges. The data remain lazy until a later operation
     requires them to be read.
     """
+    # Once xarray concatenates the files, only one set of variable attributes
+    # survives. Check each input while its own units are still available.
+    units = set()
+
+    def validate(source):
+        if variable not in source.data_vars:
+            raise ValueError(f"Dataset variable {variable!r} was not found")
+        units.add(source[variable].attrs.get("units"))
+        if len(units) != 1:
+            raise ValueError(f"Inconsistent units for {variable} across source files")
+        return source
+
     return xr.open_mfdataset(
         file_paths,
         combine="by_coords",
+        preprocess=validate,
+        join="exact",
         parallel=False,
         data_vars="all",
     )
@@ -414,10 +424,11 @@ def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
 
     for record in records:
         file_paths = record["file_paths"]
-        source_paths.update(file_paths)
+        if not record.get("keep_source"):
+            source_paths.update(file_paths)
 
         # Read in all files in list
-        with open_files(file_paths) as data:
+        with open_files(file_paths, variable=record["variable"]) as data:
 
             # Determine grid type, standardize coord names
             data, grid_info = inspect_grid(data)
