@@ -28,6 +28,7 @@ from storage.grid_topology import (
 from storage.hierarchy import product_policy, samples
 from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
 from storage.ingest_data.incremental import (
+    DAILY_SAMPLES,
     _save_month,
     combination_parameters,
     publish_calendar,
@@ -40,38 +41,6 @@ from storage.ingest_data.product_partitions import (
     register_variable,
 )
 from storage.ingest_data.publication import staged_store
-
-_EXPECTED_DAILY_SAMPLES = {"1H": 24, "3H": 8, "1D": 1}
-
-
-def daily_mean_with_coverage(
-    values: xr.DataArray,
-    native_resolution: str,
-    minimum_coverage: float,
-) -> xr.DataArray:
-    """Return daily means only where enough native samples are valid."""
-    if not 0 < minimum_coverage <= 1:
-        raise ValueError("minimum_daily_coverage must be in the interval (0, 1]")
-    try:
-        expected = _EXPECTED_DAILY_SAMPLES[native_resolution]
-    except KeyError as error:
-        raise ValueError(
-            f"Cannot create daily values from {native_resolution!r} data"
-        ) from error
-    required = math.ceil(expected * minimum_coverage)
-    resampler = values.resample(timestamp="1D")
-    result = resampler.mean(skipna=True, keep_attrs=True)
-    valid_count = resampler.count()
-    result = result.where(valid_count >= required)
-    result.attrs = values.attrs.copy()
-    result.attrs.update(
-        {
-            "polaris_daily_expected_samples": expected,
-            "polaris_daily_required_samples": required,
-            "polaris_minimum_daily_coverage": minimum_coverage,
-        }
-    )
-    return result
 
 
 def combine_daily_arrays(
@@ -172,18 +141,6 @@ def _grid_hash(grid: xr.Dataset) -> str:
         digest.update(values.tobytes())
     digest.update(json.dumps(grid.attrs, sort_keys=True, default=str).encode())
     return digest.hexdigest()
-
-
-def _write_netcdf_once(data: xr.Dataset, path: Path) -> None:
-    if path.exists():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.partial.nc")
-    try:
-        data.to_netcdf(temporary)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -314,15 +271,17 @@ def _weight_for(record: dict[str, Any], configuration: dict[str, Any]) -> float:
 
 
 def _daily_field(row, day, settings, required):
+    """Apply independent per-cell thresholds to scientific values and acquired labels."""
     with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as data:
         stats = data.sel(timestamp=pd.Timestamp(day)).load()
     field = stats.polaris_sum.where(stats.polaris_count >= required)
     if row["aggregation"] == "average":
         field = field / stats.polaris_count.where(stats.polaris_count > 0)
-    return field
+    return field.values, (stats.acquired >= required).values
 
 
 def _combine_day(inputs, day, settings, target, grids, regrid):
+    """Combine overlapping daily fields once per variant on the configured target grid."""
     config = settings.combined_dataset
     minimum = float(config["minimum_daily_coverage"])
     if not 0 < minimum <= 1:
@@ -331,7 +290,7 @@ def _combine_day(inputs, day, settings, target, grids, regrid):
     # Scientific NaNs are evaluated separately, at each cell.
     eligible = {}
     for variant, tiles in inputs.items():
-        required = math.ceil(_EXPECTED_DAILY_SAMPLES[tiles[0]["temporal_resolution"]] * minimum)
+        required = math.ceil(DAILY_SAMPLES[tiles[0]["temporal_resolution"]] * minimum)
         covered = [
             tile for tile in tiles
             if sum(stamp.startswith(day) for stamp in tile["observations"]) >= required
@@ -351,8 +310,8 @@ def _combine_day(inputs, day, settings, target, grids, regrid):
         for tile in tiles:
             y, x = tile["grid_y_start"], tile["grid_x_start"]
             ny, nx = tile["shape"]
-            footprint[y : y + ny, x : x + nx] = 1
-            values[y : y + ny, x : x + nx] = _daily_field(tile, day, settings, required).values
+            region = np.s_[y : y + ny, x : x + nx]
+            values[region], footprint[region] = _daily_field(tile, day, settings, required)
         field = xr.DataArray(values, dims=("y", "x"))
         covered = xr.DataArray(footprint, dims=("y", "x"))
         if source is not target:
@@ -375,16 +334,17 @@ def _combine_day(inputs, day, settings, target, grids, regrid):
         return None
     values, count = combine_daily_arrays(fields, weights)
     return (
-        samples(values)
-        .assign(source_count=count, polaris_covered=(footprint_count > 0).astype("int32"))
+        samples(values, footprint_count > 0)
+        .assign(source_count=count)
         .expand_dims(timestamp=[pd.Timestamp(day)])
     )
 
 
 def _combination_groups(rows):
+    """Group compatible source tiles by variable, selectors, day and dataset variant."""
     groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for row in rows:
-        if row.get("combined") or row["temporal_resolution"] not in _EXPECTED_DAILY_SAMPLES:
+        if row.get("combined") or row["temporal_resolution"] not in DAILY_SAMPLES:
             continue
         # Domain describes the footprint. Height and other physical coordinates
         # must agree before fields can contribute to the same output.
@@ -409,6 +369,7 @@ def _withdraw_periods(series, month, settings):
 
 
 def _combine(settings, regrid):
+    """Refresh days whose source revisions or combination settings changed."""
     config = settings.combined_dataset
     if not config.get("enabled"):
         return []
@@ -489,13 +450,7 @@ def _combine(settings, regrid):
             changes, withdrawn = [], []
             for day, inputs in sorted(eligible.items()):
                 dependencies = {
-                    r["series_id"]: stable_128_bit_id(
-                        {
-                            t: digest
-                            for t, digest in r["observations"].items()
-                            if t.startswith(day)
-                        }
-                    )
+                    r["series_id"]: r["day_revisions"][day]
                     for tiles in inputs.values()
                     for r in tiles
                 }

@@ -16,7 +16,13 @@ from storage.catalog import (
     ProductIndexRecord,
     stable_128_bit_id,
 )
-from storage.hierarchy import AGGREGATION_VERSION, DAY_DEFINITION, product_policy, time_ranges
+from storage.hierarchy import (
+    AGGREGATION_VERSION,
+    DAY_DEFINITION,
+    expected_counts,
+    product_policy,
+    time_ranges,
+)
 from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
 
 METADATA_SCHEMA_VERSION = 1
@@ -145,6 +151,7 @@ def variable_metadata(record, previous, settings):
 
 
 def register_variable(record, settings):
+    """Persist the union of requested storage levels for this variant and variable."""
     variant_id, parameters = dataset_variant_identity(record)
     variable = record["variable"]
     previous = None
@@ -169,47 +176,78 @@ def register_variable(record, settings):
     return metadata["levels"]
 
 
-def write_product_partitions(
-    data,
-    record,
-    *,
-    grid_id,
-    grid_shape,
-    time_unit,
-    temporal_resolution,
-    coarseness_factor,
-    settings=None,
-):
-    """Upsert observations into fixed calendar partitions at a canonical offset."""
-    settings = settings or get_settings()
+def _merge_cells(part, path, previous, expected, record, factor, replace):
+    """Overwrite acquired peers and fill only empty cells in derived levels."""
+    old = xr.load_dataset(path)
+    offsets = {
+        axis: (previous[f"grid_{axis}_start"] - record[f"grid_{axis}_start"]) // factor
+        for axis in ("y", "x")
+    }
+    spans = {d: slice(i, i + old.sizes[d]) for d, i in offsets.items()}
+    if "polaris_covered_count" not in old:
+        old["polaris_covered_count"] = expected.isel(spans).expand_dims(timestamp=old.timestamp)
+    old = old.assign_coords({d: np.arange(s.start, s.stop) for d, s in spans.items()})
+    part = part.assign_coords({d: np.arange(part.sizes[d]) for d in spans})
+    fills = {
+        name: 0 for name in part
+        if name.startswith("polaris_") and name not in ("polaris_min", "polaris_max")
+    }
+    old, part = xr.align(old, part, join="outer", fill_value=fills)
+    take = part.polaris_covered_count > 0
+    if not replace:
+        take &= old.polaris_covered_count == 0
+    if not take.any().item():
+        return None
+    merged = part.where(take, old)
+    if merged.equals(old):
+        return None
+    return merged.drop_vars(["y", "x"])
+
+
+def _compact_product(part, expected, record, factor):
+    """Trim empty borders and omit counts when every stored cell is fully covered."""
+    covered = part.polaris_covered_count.values > 0
+    times = np.flatnonzero(covered.any(axis=(1, 2)))
+    if not times.size:
+        return None
+    bounds, spans = {}, {}
+    for axis, indices, size in zip(
+        ("y", "x"),
+        (covered.any(axis=(0, 2)), covered.any(axis=(0, 1))),
+        record["shape"],
+        strict=True,
+    ):
+        positions = np.flatnonzero(indices)
+        first, stop = int(positions[0]), int(positions[-1]) + 1
+        origin = record[f"grid_{axis}_start"]
+        bounds[f"grid_{axis}_start"] = origin + first * factor
+        bounds[f"grid_{axis}_stop"] = origin + min(size, stop * factor)
+        spans[axis] = slice(first, stop)
+    part = part.isel(timestamp=times, **spans)
+    if (part.polaris_covered_count == expected.isel(spans)).all().item():
+        part = part.drop_vars("polaris_covered_count")
+    return part, bounds
+
+
+def write_product_partitions(data, record, level, settings):
+    """Publish stable tile and calendar identities independently for each level."""
     variant_id, _ = dataset_variant_identity(record)
     variable = record["variable"]
-    y, x = record.get("grid_y_start", 0), record.get("grid_x_start", 0)
+    grid_id = record["grid_id"]
+    time_unit = level.time_unit
+    temporal_resolution = level.resolution(record["temporal_resolution"])
+    coarseness_factor = level.coarseness_factor
+    expected = expected_counts(record["shape"], coarseness_factor)
+    replace = coarseness_factor == 1 and temporal_resolution == record["temporal_resolution"]
     stored = data.drop_vars([c for c in data.coords if c != "timestamp"])
-    stored.attrs = dict(
-        grid_id=grid_id,
-        grid_y_start=y,
-        grid_x_start=x,
-        aggregation=record["aggregation"],
-        aggregation_version=AGGREGATION_VERSION,
-        day_definition=DAY_DEFINITION,
-        extrema_scope="native_observations",
-        coarseness_factor=coarseness_factor,
-    )
-    for name in stored.data_vars:
-        if name not in (
-            "source_count",
-            "polaris_weight_sum",
-            "polaris_count",
-            "polaris_covered",
-        ):
-            stored[name].attrs = {"units": record["units"]} if record["units"] else {}
     existing = {row["partition_id"]: row for row in _read_jsonl(settings.product_index)}
     written = []
+    removed = False
     for label, indices in _time_partition_groups(stored, time_unit):
-        part = stored.isel(timestamp=indices)
+        part = stored.isel(timestamp=indices).load()
         identity = dict(
             series_id=record["series_id"],
+            tile=[record["grid_y_start"], record["grid_x_start"]],
             level=time_unit,
             factor=coarseness_factor,
             period=label,
@@ -225,20 +263,36 @@ def write_product_partitions(
             f"{label}_{pid}.nc",
         ).as_posix()
         path = settings.products_dir.parent / relative
-        # Source products may arrive in sub-month batches. All other outputs
-        # are complete replacements rebuilt from the corresponding support.
-        if pid in existing and time_unit in ("Source", "Hour"):
-            with xr.open_dataset(path, chunks={}) as old:
-                keep = ~old.get_index("timestamp").isin(part.timestamp.values)
-                part = xr.concat(
-                    [old.isel(timestamp=keep), part], dim="timestamp", join="exact"
-                ).sortby("timestamp")
-                # Re-encode time from the new coordinates (a first shard can
-                # have been encoded in whole days, later shards in hours).
-                part.timestamp.encoding.clear()
-                write_netcdf(part, path)
-        else:
-            write_netcdf(part, path)
+        if pid in existing and not record.get("combined"):
+            part = _merge_cells(
+                part, path, existing[pid], expected, record, coarseness_factor, replace
+            )
+            if part is None:
+                continue
+        compact = _compact_product(part, expected, record, coarseness_factor)
+        if compact is None:
+            if pid in existing and record.get("combined"):
+                path.unlink()
+                del existing[pid]
+                removed = True
+            continue
+        part, bounds = compact
+        part.attrs = dict(
+            grid_id=grid_id,
+            **bounds,
+            aggregation=record["aggregation"],
+            aggregation_version=AGGREGATION_VERSION,
+            day_definition=DAY_DEFINITION,
+            extrema_scope="native_observations",
+            coarseness_factor=coarseness_factor,
+        )
+        for name in part.data_vars:
+            if name not in (
+                "source_count", "polaris_weight_sum", "polaris_count", "polaris_covered_count"
+            ):
+                part[name].attrs = {"units": record["units"]} if record["units"] else {}
+        part.timestamp.encoding.clear()
+        write_netcdf(part, path)
         with path.open("rb") as stream:
             revision = hashlib.file_digest(stream, "sha256").hexdigest()
         timestamps = part.timestamp.values
@@ -251,10 +305,7 @@ def write_product_partitions(
             coarseness_factor=coarseness_factor,
             time_start=timestamp_string(timestamps[0]),
             time_end=timestamp_string(timestamps[-1]),
-            grid_y_start=y,
-            grid_x_start=x,
-            grid_y_stop=y + grid_shape[0],
-            grid_x_stop=x + grid_shape[1],
+            **bounds,
             relative_path=relative,
             aggregation=record["aggregation"],
             series_id=record["series_id"],
@@ -266,29 +317,11 @@ def write_product_partitions(
         ).to_dict()
         existing[pid] = row
         written.append(row)
-    if written:
+    if written or removed:
         _write_jsonl_atomically(
             settings.product_index, sorted(existing.values(), key=lambda r: r["partition_id"])
         )
     return written
-
-
-def _preserve_compression(source: xr.DataArray, target: xr.DataArray) -> None:
-    """Copy compatible NetCDF compression settings to an output variable."""
-    for key in ("zlib", "complevel", "shuffle", "fletcher32", "chunksizes", "contiguous"):
-        target.encoding.pop(key, None)
-    if not source.encoding.get("zlib", False):
-        return
-    target.encoding["zlib"] = True
-    for key in ("complevel", "shuffle", "fletcher32"):
-        if key in source.encoding:
-            target.encoding[key] = source.encoding[key]
-    chunks = source.encoding.get("chunksizes")
-    if chunks is not None and len(chunks) == target.ndim:
-        target.encoding["chunksizes"] = tuple(
-            min(int(chunk), target.sizes[dimension])
-            for chunk, dimension in zip(chunks, target.dims)
-        )
 
 
 def timestamp_string(value) -> str:

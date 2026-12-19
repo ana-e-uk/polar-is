@@ -377,6 +377,8 @@ def remove_singleton_source_coordinates(ds: xr.Dataset) -> xr.Dataset:
     result = ds
     retained = {
         "timestamp",
+        "y",
+        "x",
         "latitude",
         "longitude",
         "projection_y",

@@ -10,7 +10,7 @@ import xarray as xr
 from test_ingest_data import _settings, _write_jsonl
 
 from polaris.config import get_settings
-from storage.hierarchy import product_policy, values_from_statistics
+from storage.hierarchy import product_policy, spatial_coverage_percent, values_from_statistics
 from storage.ingest_data.combine_data import combine_data
 from storage.ingest_data.incremental import support_index
 from storage.ingest_data.ingest_data import (
@@ -193,7 +193,7 @@ def test_fresh_store_incremental_matches_one_shot_with_missing_and_padded_cells(
     assert saved["aggregation"] == day["aggregation"] and len(saved["levels"]) == 4
 
 
-def test_incomplete_only_gap_fill_retry_conflict_and_failure_rollback(tmp_path):
+def test_incomplete_day_gap_fill_and_finer_replay_preserve_daily_estimate(tmp_path):
     settings = settings_for(tmp_path)
     dates = pd.date_range("2020-02-29 01:30", periods=8, freq="3h")
     policy = levels((1, "day"))
@@ -209,10 +209,9 @@ def test_incomplete_only_gap_fill_retry_conflict_and_failure_rollback(tmp_path):
         == 0
     )
     assert before == products(settings)
-    with pytest.raises(ValueError, match="Conflicting observation"):
-        batch(settings, tmp_path / "conflict", dates[3:4], 5, policy, cadence="3H")
+    batch(settings, tmp_path / "conflict", dates[3:4], 5, policy, cadence="3H")
     assert before == products(settings)
-    assert settings.standardized_data_.read_text().strip()
+    assert not settings.standardized_data_.read_text().strip()
 
 
 def test_months_years_leap_day_and_year_boundary(tmp_path):
@@ -346,13 +345,13 @@ def test_remapping_method_and_distinct_spatial_coverage(tmp_path, variable, meth
     output = combine_data(settings=settings, regrid=shifted)
     product = read_product(settings, output[0])
     assert product.source_count[0, 0].values.tolist() == [1, 2, 2]
-    assert product.polaris_covered[0, 0].values.tolist() == [1, 1, 1]
+    assert (spatial_coverage_percent(product, output[0]) == 100).all()
     assert not combine_data(
         settings=settings, regrid=lambda *args: pytest.fail("already processed")
     )
 
 
-def test_canonical_windows_and_failed_overlap(tmp_path):
+def test_canonical_windows_accept_unaligned_crops_but_require_matching_coordinates(tmp_path):
     from storage.ingest_data.incremental import grid_window
 
     settings = settings_for(tmp_path)
@@ -364,8 +363,11 @@ def test_canonical_windows_and_failed_overlap(tmp_path):
     tile = template.isel(y=slice(2, 4), x=slice(4, 6))
     grid_window(tile, info, settings)
     assert (info["grid_y_start"], info["grid_x_start"]) == (2, 4)
-    with pytest.raises(ValueError, match="aligned"):
-        grid_window(template.isel(y=slice(1, 3)), info, settings)
+    tile = template.isel(y=slice(1, 3))
+    grid_window(tile, info, settings)
+    assert info["grid_y_start"] == 1
+    with pytest.raises(ValueError, match="does not match"):
+        grid_window(tile.assign_coords(latitude=tile.latitude + 0.1), info, settings)
 
 
 def test_one_batch_multiple_records_and_later_queue_reuses_saved_policy(tmp_path):
@@ -530,7 +532,7 @@ def test_combination_checks_acquired_timestamps_before_scientific_validity(tmp_p
     for name in ("a", "b"):
         batch(settings, tmp_path / f"last-{name}", dates[17:18], np.nan, policy, dataset=name)
     product = read_product(settings, next(iter(products(settings).values())))
-    assert (product.polaris_covered == 1).all()
+    assert "polaris_covered_count" not in product
     assert (product.source_count == 0).all()
     assert values_from_statistics(product, "average").isnull().all()
     settings.combined_dataset["minimum_daily_coverage"] = 1
@@ -558,3 +560,34 @@ def test_invalidation_when_disabled_and_automatic_retry_after_resume(tmp_path):
     row = next(iter(products(settings).values()))
     assert not row["stale"]
     np.testing.assert_allclose(values_from_statistics(read_product(settings, row), "average"), 4)
+
+
+def test_three_hour_combination_checks_each_cell_against_coverage_threshold(tmp_path):
+    settings = settings_for(tmp_path)
+    dates = pd.date_range("2020-01-01", periods=8, freq="3h")
+    policy = levels((4, "year"))
+    batch(settings, tmp_path / "a", dates, 1, policy, cadence="3H")
+    values = np.full((8, 3, 3), 5.0)
+    values[:2, 0, 0] = np.nan
+    values[:3, 1, 1] = np.nan
+    batch(settings, tmp_path / "b", dates, values, policy, cadence="3H", dataset="b")
+    row = next(iter(products(settings).values()))
+    combined = read_product(settings, row)
+    result = values_from_statistics(combined, row["aggregation"])
+    assert result[0, 0, 0].item() == pytest.approx(3)
+    assert result[0, 1, 1].item() == pytest.approx(1)
+    assert combined.source_count[0, 0, 0] == 2
+    assert combined.source_count[0, 1, 1] == 1
+
+
+def test_edge_coverage_counts_only_real_positions_and_ignores_latitude_weights(tmp_path):
+    settings = settings_for(tmp_path)
+    dates = pd.date_range("2020-01-01", periods=24, freq="h")
+    batch(settings, tmp_path / "a", dates, np.nan, levels((2, "day")))
+    row = next(iter(products(settings).values()))
+    product = read_product(settings, row)
+    assert "polaris_covered_count" not in product
+    assert (spatial_coverage_percent(product, row) == 100).all()
+    assert values_from_statistics(product, "average").isnull().all()
+    product["polaris_covered_count"] = (("timestamp", "y", "x"), [[[3, 1], [0, 1]]])
+    np.testing.assert_array_equal(spatial_coverage_percent(product, row)[0], [[75, 50], [0, 100]])

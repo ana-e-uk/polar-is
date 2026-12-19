@@ -91,8 +91,8 @@ outside this repository. Accept applicable dataset terms at the provider.
 For remote acquisition add a `remote` object to a policy record, for example
 `"remote": {"start":"2020-02-28","end":"2020-03-01","coordinates":[10,12,70,72]}`.
 The command requests inclusive UTC days. It splits by calendar month and
-uses the smallest complete aligned ERA5 grid blocks surrounding the requested
-coordinates in west, east, south, north order. Omit coordinates for the global
+maps ERA5 coordinates in west, east, south, north order to native quarter-degree
+indices. Requests can cut across hierarchy cells. Omit coordinates for the global
 grid. Requests spanning the 0° seam may require two files. The request planner
 returns actual provider parameters before transfer. Successful shards are
 verified and queued individually so a failed transfer can be retried.
@@ -119,26 +119,49 @@ adapter here. Supply supported local inputs through the manifest.
 * `average` uses equal weights across time and canonical cell areas across space.
   `accumulated` sums valid observations across both dimensions. All-missing
   support yields a missing result. Supply interval amounts, never running counters.
-* A continuation must identify the same variant, physical units and aligned grid.
-  Treat local files as complete grids or supply a `grid_template` path in the
-  manifest for crops. Use the same full template for each crop. Projected
-  crops also need native `grid_y_start` and `grid_x_start`. Crop edges must
-  enclose complete globally aligned cells for the managed levels, except at
-  the outer grid edge. Provider downloads already align to the supported factors.
-  If adding a coarser spatial level would split one of its cells across stored
-  local windows, preflight rejects the change before consuming the inputs.
-  Align local crops to all planned factors to allow later expansion.
-* Rectilinear inputs are divided at bucket boundaries aligned to hierarchy
-  cells. Projected bucket bounds can overlap and serve as lookup filters.
-  Exact native-grid intersections divide shifted, nested or larger windows
-  into disjoint partitions. The staged update slices existing products and
-  daily support where necessary. Each cell and timestamp contributes once.
-* Rerunning identical samples skips them. Conflicting values on the same native
-  timestamp and window are rejected. A continuation may fill gaps or cross month
-  and year boundaries. Preflight checks a new series across all incoming shards.
-  Later sparse fills must match the registered cadence and timestamp phase.
-  Unfinished calendar periods remain in support until all
-  expected timestamps are present. Scientific NaNs do not imply absent time steps.
+* A continuation must match the variant, units, cadence, timestamp phase and
+  canonical grid. Polaris checks new series across all incoming shards. Later
+  batches may have gaps or span month and year boundaries.
+* A local file represents a complete grid unless its manifest record supplies
+  a full `grid_template` path. Use the same template for each crop. Projected
+  crops also need native `grid_y_start` and `grid_x_start`. Any crop within the
+  grid is valid, including a single source position.
+* A source position `(y, x)` belongs to `(y // N, x // N)` at `coarsen-N`.
+  Both factors 2 and 4 start at the original source origin. Stable tile
+  boundaries come from the full grid's bucket edges rounded down to a common
+  multiple of the supported factors. Only the outer grid edge can shorten a
+  hierarchy cell. Projected bucket rectangles can overlap, but each native
+  position belongs to one tile. A product file may omit empty outer rows and
+  columns. Its index records the actual stored bounds. Keep the bucket grid and
+  supported factors fixed for a store. A variable's policy can add any level
+  from those factors at any time.
+* Within a batch, the last manifest record wins at each overlapping source
+  position and timestamp, including a downloaded NaN. Polaris combines all
+  shards of a tile before creating estimates. A later download replaces
+  observations at the same spatial and temporal resolution and fills gaps.
+  Existing coarser estimates and their coverage stay fixed, even after a full
+  finer download. For example, adding hours for January 1 and 2 leaves the
+  existing daily files for both days intact. A new coarser cell uses available
+  native positions with complete time sequences. An estimate first created
+  from partial spatial coverage can therefore differ from a one-batch estimate.
+* A daily estimate requires all 24 hourly or eight three-hourly labels per
+  position. A month or year requires each expected day or native calendar label
+  at that position. Unfinished cells keep temporary samples for overlap
+  replacement until the day is complete. Scientific NaNs count as acquired
+  labels and remain excluded from numerical sums, weights and extrema.
+
+### Key ingestion functions
+
+| Function | Purpose |
+|---|---|
+| `ingest_data.check_data` | Checks the grid, variable policy and timestamp consistency before consuming queued files. |
+| `windows.bucket_parts` | Selects fixed, nonoverlapping tiles and the part of the crop inside each one. |
+| `incremental.ingest_batch` | Groups source observations by tile and month before deriving products. |
+| `incremental._update_support` | Merges unfinished days and tracks revisions only for changed daily inputs. |
+| `incremental.publish_calendar` | Builds daily, monthly and yearly estimates from temporally complete native cells. |
+| `product_partitions._merge_cells` | Updates native peers and fills empty derived cells while retaining existing estimates. |
+| `hierarchy.spatial_coverage_percent` | Computes the acquired percentage from the indexed grid bounds and optional counts. |
+| `combine_data._combine` | Checks the combination policy and daily revisions to skip unchanged days. |
 
 ### Storage and recovery
 
@@ -148,25 +171,29 @@ adapter here. Supply supported local inputs through the manifest.
 | `catalogs/grids.jsonl` and `catalogs/grids/` | Full canonical grids, mapping and area |
 | `bucket_lookup/` | Geographic bucket to native grid windows |
 | `products/` and `metadata.jsonl` | Selected NetCDF partitions and product index |
-| `support/series.jsonl` and `support/<series_id>/` | Timestamp digests, monthly statistics and optional spatial block fingerprints |
+| `support/series.jsonl` and `support/<series_id>/` | Acquired labels, daily revisions, monthly statistics and unfinished observations |
 | `tmp/standardized/` | Checkpoint for the current batch |
 | `query_log.jsonl` | Existing accepted-query log |
 
 The product index includes a stable logical partition ID, revision, byte size,
 native grid window with exclusive stops, actual cadence, inclusive time runs,
 stored fields, aggregation and stale flag. Product time bounds are labels.
-Use each series' phase and time runs to distinguish gaps from missing values.
-A native factor-1 product stores the original field. Other levels provide
-weighted sums and weights or sums and counts. Extrema describe underlying
-observations. Combined products include maximum contributor count and
-`polaris_covered`, the number of covered target cell-days, independent of
-scientific validity. Never use stale combined partitions.
+Time runs and spatial bounds describe candidate coverage. Check individual cells
+with `spatial_coverage_percent(product, row)` from `storage.hierarchy`, passing
+the complete NetCDF partition and its index row. An omitted `polaris_covered_count`
+means every indexed cell is fully acquired. Otherwise this field stores the
+number of distinct native positions contributing to each cell and timestamp,
+using one byte per cell at the configured factors. The denominator follows from
+the factor and clipped grid bounds. Three of four positions means 75% regardless
+of latitude. Zero means the cell was absent. A positive count can still accompany
+a missing scientific value. Coverage describes the observations used when the
+estimate was created.
 
-When a month retains a complete native field from the start, a later split can
-verify overlaps from that field. Otherwise a multi-block window keeps a binary
-`.npy` file with one 16-byte fingerprint per splittable block per timestamp.
-The support index records its path, byte size and block side length. Count these
-files toward storage use. Small local blocks cost more per native cell.
+Factor-1 Source and Hour products store the original field. Other products store
+weighted sums and weights or sums and counts, along with native extrema. Combined
+products also include the maximum contributor count. Each target position with
+positive remapped acquisition coverage counts as one position. Never use stale
+combined partitions.
 
 The ingestion lock serializes writers. Capacity preflight defaults to 2.5
 times raw input bytes. Adjust `--disk-space-multiplier` for larger hierarchies.
@@ -192,22 +219,22 @@ Correct the cause and retry combination alone with
 Combination waits until the configured target grid has been ingested. It discovers compatible
 variables from stored series. It groups observations with matching physical
 parameters and units, treating region and domain as geographic footprints.
-A day needs at least two overlapping source variants. For each tile the
-configured daily threshold (default 75%) first applies to distinct acquired
-timestamps. At the default, a tile with fewer than 18 hourly labels contributes
-no footprint. Raising the threshold can withdraw a previously eligible day
-and its dependent calendar products on the next run.
-Within eligible tiles the same threshold applies to valid observations per
-cell. A covered cell can have a scientific missing value, and a single valid
-contributor suffices. Each source supplies a daily mean or daily sum, followed
+A day needs at least two overlapping source variants. The configured daily
+threshold (default 75%) applies to distinct acquired timestamps at each native
+position. At the default, a cell with fewer than 18 hourly labels contributes
+no footprint. The same threshold applies separately to valid observations.
+Raising the threshold can withdraw an existing day and its dependent calendar
+products on the next run. Adding finer products alone preserves daily revisions
+and skips recombination. A changed daily source or combination policy triggers
+another calculation of the affected days. A covered cell can have a scientific
+missing value, and a single valid contributor suffices. Each source supplies a daily mean or daily sum, followed
 by the configured weighted mean across available sources. Different grids require
 xESMF with ESMF/ESMPy. Averages use bilinear remapping and cell totals use
 conservative remapping of densities, converted back to target cell totals.
 
-Daily input revisions and the combination policy identify reusable results.
 Ingestion marks affected partitions stale even while combination is disabled.
 The next automatic or manual run updates changed days and their dependent
-calendar products. Repeated runs skip unchanged days.
+calendar products.
 The current access implementation still requires exact product matches. The
 new support metadata and aggregation helpers are for the subsequent access phase.
 

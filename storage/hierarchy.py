@@ -75,11 +75,31 @@ def time_ranges(timestamps, resolution):
     return runs
 
 
-def samples(values):
-    """Unweighted native statistics. Missing observations have zero support."""
+def expected_counts(shape, factor):
+    """Count native positions in each cell, clipping only at the outer grid edges."""
+    rows, cols = (np.minimum(factor, n - np.arange(0, n, factor)) for n in shape)
+    counts = np.multiply.outer(rows, cols).astype(np.min_scalar_type(factor**2))
+    return xr.DataArray(counts, dims=("y", "x"))
+
+
+def spatial_coverage_percent(product, row):
+    """Return acquired native positions as a percentage of each indexed cell."""
+    shape = [row[f"grid_{axis}_stop"] - row[f"grid_{axis}_start"] for axis in ("y", "x")]
+    expected = expected_counts(shape, row["coarseness_factor"])
+    covered = product.get("polaris_covered_count", expected)
+    if "timestamp" not in covered.dims:
+        covered = covered.expand_dims(timestamp=product.timestamp)
+    return 100.0 * covered / expected
+
+
+def samples(values, covered=None):
+    """Separate acquired positions from valid scientific observations."""
     values = values.astype("float64")
     return xr.Dataset(
         {
+            "polaris_covered_count": (
+                xr.ones_like(values, dtype="uint8") if covered is None else covered.astype("uint8")
+            ),
             "polaris_sum": values.fillna(0),
             "polaris_count": values.notnull().astype("int32"),
             "polaris_min": values,
@@ -96,11 +116,14 @@ def reduce_statistics(stats, *, frequency=None, factor=1):
             name, "sum"
         )
         if frequency:
-            array = getattr(array.resample(timestamp=frequency), method)(skipna=True)
+            temporal = "min" if name == "polaris_covered_count" else method
+            array = getattr(array.resample(timestamp=frequency), temporal)(skipna=True)
         if factor > 1:
             grouped = array.coarsen(y=factor, x=factor, boundary="pad")
             array = getattr(grouped, method)(skipna=True)
-        if name in ("source_count", "polaris_count", "polaris_covered"):
+        if name == "polaris_covered_count":
+            array = array.fillna(0).astype(np.min_scalar_type(factor**2))
+        elif name in ("source_count", "polaris_count"):
             array = array.fillna(0).astype("int16" if name == "source_count" else "int32")
         result[name] = array
     return xr.Dataset(result)

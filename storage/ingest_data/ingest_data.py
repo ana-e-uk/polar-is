@@ -25,7 +25,7 @@ from storage.catalog import (
     GridCatalogRecord,
     ProductIndexRecord,
 )
-from storage.grid_topology import add_grid_topology, canonical_grid
+from storage.grid_topology import add_grid_topology, canonical_grid_id
 from storage.hierarchy import normalize_temporal_resolution, product_policy
 from storage.ingest_data.aggregate_data import (
     aggregate_standardized_metadata,
@@ -36,12 +36,13 @@ from storage.ingest_data.downloaded_manifest import (
     consume_downloaded_records,
     downloaded_manifest_lock,
 )
-from storage.ingest_data.incremental import check_cadence, support_index
+from storage.ingest_data.incremental import check_cadence, resolve_grid, support_index
 from storage.ingest_data.product_partitions import dataset_variant_identity, variable_metadata
 from storage.ingest_data.standardize import (
     get_standard_var_name,
     inspect_grid,
     open_files,
+    remove_singleton_source_coordinates,
     sort_lat_lon,
     standardize,
     validate_lat_lon,
@@ -336,10 +337,6 @@ def validate_existing_store(
     for item in support:
         if not _resolved_storage_path(storage_root, item["relative_path"]).is_file():
             raise IngestionStateError(f"Missing continuation support for {item['series_id']}")
-        if "block_path" in item:
-            blocks = _resolved_storage_path(storage_root, item["block_path"])
-            if not blocks.is_file() or blocks.stat().st_size != item["block_bytes"]:
-                raise IngestionStateError(f"Missing or incomplete window fingerprints: {blocks}")
     if not index and not support:
         catalog_assets = {
             path.resolve()
@@ -538,6 +535,10 @@ def check_data(
         (dataset_variant_identity(row)[0], row["variable"]): row["phase_seconds"]
         for row in support
     }
+    grids = {
+        (dataset_variant_identity(row)[0], row["variable"]): row["grid_id"]
+        for row in support
+    }
     new_times = {}
     record_keys = []
 
@@ -587,10 +588,14 @@ def check_data(
 
                 data, variable = get_standard_var_name(data, record, settings=settings)
                 data, grid_type = add_grid_topology(data, variable, grid_info["grid_type"])
-                canonical_grid(data, grid_type)
+                data = remove_singleton_source_coordinates(data)
+                _, grid = resolve_grid(data, dict(record, grid_type=grid_type))
+                grid_id = canonical_grid_id(grid)
 
                 cadence = normalize_temporal_resolution(record["temporal_resolution"])
                 key = dataset_variant_identity(record)[0], variable
+                if grids.setdefault(key, grid_id) != grid_id:
+                    raise ValueError("Inconsistent canonical grid for this variable")
                 record_keys.append(key)
                 known[key] = variable_metadata(
                     dict(
@@ -629,23 +634,6 @@ def check_data(
         actual = infer_native_temporal_resolution(index, declared)
         if actual != declared:
             raise ValueError(f"declared cadence {declared} does not match {actual}")
-
-    # A new spatial factor must be compatible with prior local crop edges.
-    # Otherwise separate padded fragments would claim the same coarsened cell.
-    grids = {row["grid_id"]: row for row in _read_jsonl(settings.grids_catalog)}
-    requested = set(record_keys)
-    for row in support:
-        key = dataset_variant_identity(row)[0], row["variable"]
-        if key not in requested or row["levels"] == known[key]["levels"]:
-            continue
-        grid = grids[row["grid_id"]]
-        levels = product_policy(known[key], row["temporal_resolution"], settings)
-        factor = math.lcm(*(level.coarseness_factor for level in levels))
-        for axis, size in zip(("y", "x"), row["shape"], strict=True):
-            start = row[f"grid_{axis}_start"]
-            stop = start + size
-            if start % factor or (stop != grid[f"shape_{axis}"] and stop % factor):
-                raise ValueError("Stored crop boundaries are not aligned to the requested level")
 
     # Earlier shards must also materialize levels requested by a later shard.
     records = [

@@ -40,8 +40,8 @@ def test_provider_calendar_seam_footprint_and_carra():
     planned = plan_requests(record, settings)
     assert len(planned) == 4
     assert [p.parameters["day"] for p in planned] == [["29"], ["29"], ["01"], ["01"]]
-    assert planned[0].parameters["area"] == [20.75, 0, 20, 0.75]
-    assert planned[1].parameters["area"] == [20.75, 359, 20, 359.75]
+    assert planned[0].parameters["area"] == [20.25, 0, 20, 0.25]
+    assert planned[1].parameters["area"] == [20.25, 359.75, 20, 359.75]
     assert planned[0].parameters["variable"] == ["2m_temperature"]
     request = remote(
         dataset="carra_height",
@@ -81,14 +81,14 @@ class FakeCDS:
             {
                 "t2m": (
                     ("valid_time", "latitude", "longitude"),
-                    np.ones((hours, 4, 4)),
+                    np.ones((hours, 2, 2)),
                     {"units": "K"},
                 )
             },
             coords={
                 "valid_time": times,
-                "latitude": np.arange(20.75, 19.99, -0.25),
-                "longitude": np.arange(10.0, 11.0, 0.25),
+                "latitude": np.arange(20.25, 19.99, -0.25),
+                "longitude": np.arange(10.0, 10.5, 0.25),
             },
         )
         return Mock(download=ds.to_netcdf)
@@ -116,7 +116,7 @@ def test_remote_first_ingestion_and_idempotent_retry_after_interruption(tmp_path
     assert len(index) == 2
     assert len({row["grid_id"] for row in index}) == 1
     assert all(r["grid_y_start"] == 440 and r["grid_x_start"] == 40 for r in index)
-    assert all(r["grid_y_stop"] == 444 and r["grid_x_stop"] == 44 for r in index)
+    assert all(r["grid_y_stop"] == 442 and r["grid_x_stop"] == 42 for r in index)
 
 
 def test_incomplete_download_is_never_queued(tmp_path):
@@ -193,7 +193,7 @@ def test_carra_grib_analysis_handoff(tmp_path, monkeypatch):
 
 
 def test_shifted_era5_download_extends_policy_and_preserves_daily_totals(tmp_path, monkeypatch):
-    """Expand an already ingested day, with one 4x4 block in common."""
+    """Extend the daily footprint while adding hours only for the second request."""
     settings = _settings(tmp_path)
     settings.name_docs = get_settings().name_docs
     request = tmp_path / "requests.json"
@@ -231,8 +231,7 @@ def test_shifted_era5_download_extends_policy_and_preserves_daily_totals(tmp_pat
         "levels"
     ] == [day, hour]
     assert {(r["grid_x_start"], r["grid_x_stop"], r["temporal_resolution"]) for r in rows} == {
-        (40, 44, "Day"), (44, 48, "Day"), (48, 52, "Day"),
-        (44, 48, "Hour"), (48, 52, "Hour"),
+        (40, 50, "Day"), (44, 50, "Hour"),
     }
     for row in rows:
         with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as product:

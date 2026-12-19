@@ -8,7 +8,6 @@ import xarray as xr
 from storage.grid_topology import add_rectilinear_bounds
 from storage.ingest_data.combine_data import (
     combine_daily_arrays,
-    daily_mean_with_coverage,
     regrid_daily_to_target,
     xesmf_grid,
 )
@@ -33,22 +32,6 @@ def _rectilinear_dataset(timestamps, value, *, missing=()):
         longitude=("x", [0.0, 0.25], {"standard_name": "longitude"}),
     )
     return add_rectilinear_bounds(data)
-
-
-def test_three_hour_daily_coverage_is_checked_per_cell():
-    timestamps = pd.date_range("2020-01-01", periods=8, freq="3h")
-    source = _field(
-        timestamps,
-        5.0,
-        missing=[(0, 0, 0), (1, 0, 0), (0, 1, 1), (1, 1, 1), (2, 1, 1)],
-    )
-
-    daily = daily_mean_with_coverage(source, "3H", 0.75)
-
-    assert daily.sizes["timestamp"] == 1
-    assert daily.sel(y=0, x=0).item() == 5.0  # 6 of 8 samples
-    assert np.isnan(daily.sel(y=1, x=1).item())  # only 5 of 8 samples
-    assert daily.attrs["polaris_daily_required_samples"] == 6
 
 
 def test_equal_weight_combination_uses_every_available_value():
