@@ -192,6 +192,7 @@ class TilePlanner:
             (r["phase_seconds"] for r in support if r["series_id"] in ids), 0
         ))
         self.levels = defaultdict(list)
+        self.by_month = defaultdict(list)
         self.runs = {}
         self.counts = {}
         self.partial_inputs = set()
@@ -205,6 +206,10 @@ class TilePlanner:
             self.levels[key].append(i)
             runs = row.get("time_ranges") or [(row["time_start"], row["time_end"])]
             self.runs[i] = [(pd.Timestamp(a), pd.Timestamp(b)) for a, b in runs]
+            # Route point lookups directly to the relevant monthly or yearly files.
+            first, last = self.runs[i][0][0], self.runs[i][-1][1]
+            for month in range(first.year * 12 + first.month, last.year * 12 + last.month + 1):
+                self.by_month[key, month].append(i)
         self.factors = sorted({1, self.factor, *(f for f, _ in self.levels)}, reverse=True)
 
     def labels(self, start, stop, cadence):
@@ -245,7 +250,7 @@ class TilePlanner:
 
     def at(self, y, x, t, f, cadence):
         """Find a positive-coverage record at this exact hierarchy position."""
-        for i in self.levels.get((f, cadence), ()):
+        for i in self.by_month.get(((f, cadence), t.year * 12 + t.month), ()):
             row = self.rows[i]
             if not (row["grid_y_start"] <= y < row["grid_y_stop"]
                     and row["grid_x_start"] <= x < row["grid_x_stop"]):
@@ -409,6 +414,8 @@ class TilePlanner:
             reverse=True,
         )
         for f, cadence in candidates:
+            if not pending:
+                break
             checked = set()
             for y, x, t in sorted(pending):
                 origin = (y // f * f, x // f * f, t) if spatial else (y, x, period(t, cadence))
@@ -420,8 +427,12 @@ class TilePlanner:
                     parts = {(u, v, t) for u, v in self.subcells(a, b, f, self.factor)}
                     sources = [(a, b, t)]
                 else:
-                    stop = end(label, cadence)
-                    parts = {(y, x, h) for h in self.labels(label, stop, self.target)}
+                    labels = self.labels(label, end(label, cadence), self.target)
+                    # A partial interval cannot use this parent. Check the actual
+                    # first and last labels before building a set for each cell.
+                    if not labels or labels[0] < self.start or labels[-1] >= self.stop:
+                        continue
+                    parts = {(y, x, h) for h in labels}
                     sources = ((u, v, label) for u, v in self.subcells(y, x, self.factor, f))
                 if not parts or not parts <= pending:
                     continue
@@ -501,10 +512,12 @@ def refine_group(q, group, settings, approximate):
         grid = _load_grid(settings.grids_dir / f"{group.grid_id}.nc")
     layout = TilePlanner(q, group, settings, grid).build(approximate)
     hits, misses = set(), set()
+    times = [(t, t.to_pydatetime()) for t in layout.times]
     for y, x in layout.positions:
-        for t in layout.times:
+        position = f"{y},{x}"
+        for t, stamp in times:
             dest = misses if (y, x, t) in layout.missing else hits
-            dest.add((f"{y},{x}", t.to_pydatetime()))
+            dest.add((position, stamp))
     warnings = []
     if misses:
         warnings.append(f"Data out of bounds for {len(misses)} requested positions or intervals.")

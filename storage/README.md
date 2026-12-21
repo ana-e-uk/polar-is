@@ -136,6 +136,8 @@ The CLI and browser use the same [job API](../api/README.md#job-api).
 4. For remaining gaps, check retained daily statistics and unfinished observations. A Combined query checks published Combined products and their retained summaries first. It can then combine eligible local sources for missing days without writing new products. A query naming a source stays on that source.
 5. Propose only missing inputs. Combined downloads require explicit entries in `access.combined_sources` and a possible second contributor at that position and time. ERA5 transfers whole UTC days and CARRA transfers whole domains. Recheck before download and plan again after ingestion.
 
+Find queries return the passing values and their coordinates. For means and sums, filter comparisons treat differences within 64 times double-precision machine epsilon relative to the threshold as equal. This keeps rounding from changing matches after area weighting. Minima and maxima use direct comparisons.
+
 The NetCDF reader loads small fields in one call, uses a bounding slice for
 compact selections and groups sparse reads by compressed chunk. Tune
 `access.netcdf_reads` in `config.yaml`. To compare the strategies on temporary

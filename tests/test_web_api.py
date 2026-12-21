@@ -579,3 +579,29 @@ def test_filtered_outputs_include_only_passing_positions(tmp_path, function, thr
     finally:
         app.dependency_overrides.clear()
         job_service.clear()
+
+
+def test_catalog_offers_physical_variants_before_a_combined_product_exists(tmp_path):
+    from api.interface.app import _catalog
+    from storage.query_data.query_data import normalize_query
+    from test_access import combined_settings, query
+    from test_ingestion_v1 import batch, levels
+
+    settings = combined_settings(tmp_path)
+    settings.combined_dataset["enabled"] = False
+    dates = pd.date_range("2020-01-01", periods=24, freq="h")
+    for region in ("west", "east"):
+        batch(settings, tmp_path / region, dates, 2, levels((1, "year")),
+              parameters={"height": "15m", "region": region})
+    settings = replace(settings, access=dict(settings.access, combined_sources=[
+        dict(repository="test", dataset="b", additional_parameters={"height": "30m"})
+    ]))
+    settings.combined_dataset["enabled"] = True
+    combined = next(dataset for repo in _catalog(settings)["repositories"]
+                    for dataset in repo["datasets"] if dataset["name"] == "combined")
+    variants = combined["variants_by_variable"]["temp"]
+    assert variants == [{"height": "15m"}, {"height": "30m"}]
+    for parameters in variants:
+        q = query(repository="polaris", dataset="combined", time_unit="Day",
+                  additional_parameters=parameters)
+        assert normalize_query(q, settings).additional_parameters == parameters

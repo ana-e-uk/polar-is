@@ -82,7 +82,10 @@ def retained_blocks(q, settings, index):
         native = row["temporal_resolution"]
         cadence = "1D" if native in DAILY_SAMPLES else native
         unit = {"1D": "Day", "1MS": "Month", "1YS": "Year"}[cadence]
-        days = row["observations"] if row.get("combined") else row["day_revisions"]
+        if row.get("combined"):
+            days = [stamp for stamp, signature in row["observations"].items() if signature]
+        else:
+            days = row["day_revisions"]
         if days:
             yield _block(row, time_ranges(sorted(days), cadence), cadence, unit)
         if row.get("pending_ranges"):
@@ -116,7 +119,8 @@ def local_combined(q, settings, blocks):
     """Rebuild missing Combined days in memory only when two compatible datasets exist."""
     if not settings.combined_dataset.get("enabled") or q.time_unit == "Hour":
         return
-    stored = {stamp[:10] for r in blocks if r.get("support") for stamp in r["observations"]}
+    stored = {stamp[:10] for r in blocks if r.get("support")
+              for stamp, signature in r["observations"].items() if signature}
     days = {day: inputs for day, inputs in source_days(q, settings).items()
             if day not in stored and len(inputs) >= 2}
     if not days:

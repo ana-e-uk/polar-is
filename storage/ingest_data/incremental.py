@@ -139,12 +139,17 @@ def invalidate_combined(info, days, support, settings):
         return
     # Invalidate stored dependencies even if combination is currently disabled
     # or its configuration was removed.
-    derived = {
-        row["series_id"]
-        for row in support
-        if row.get("combined") and row["variable"] == info["variable"]
-        and row["additional_parameters"] == combination_parameters(info)
-    }
+    derived = set()
+    for row in support:
+        if (not row.get("combined") or row["variable"] != info["variable"]
+                or row["additional_parameters"] != combination_parameters(info)):
+            continue
+        derived.add(row["series_id"])
+        # A retained day can exist before its first monthly or yearly product.
+        # Keep the label for replacement or withdrawal, but invalidate its signature.
+        for stamp in row["observations"]:
+            if stamp[:10] in days:
+                row["observations"][stamp] = None
     if not derived:
         return
     rows = _read_jsonl(settings.product_index)

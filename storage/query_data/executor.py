@@ -7,6 +7,7 @@ from datetime import datetime
 from collections import defaultdict
 from functools import lru_cache
 import json
+import math
 import operator
 from pathlib import Path
 from typing import Any
@@ -145,6 +146,18 @@ OPERATIONS = {
     "ne": operator.ne, "ge": operator.ge, "gt": operator.gt,
 }
 
+# Area weighting and reduction order can move an equal mean a few ulps.
+FILTER_RTOL = 64 * np.finfo(float).eps
+
+
+def _filter_values(query, values):
+    """Compare computed sums and means at the same precision as predicate pruning."""
+    threshold = query.filter_value
+    if query.aggregation_method in ("mean", "sum"):
+        equal = np.isclose(values, threshold, rtol=FILTER_RTOL, atol=0)
+        values = np.where(equal, threshold, values)
+    return np.isfinite(values) & OPERATIONS[query.predicate](values, threshold)
+
 
 def _batches(cells, maximum=1_000_000):
     """Bound temporary point and weight arrays while keeping each contiguous run intact."""
@@ -254,6 +267,10 @@ def _prune(query, group, settings, layout):
         lo = min(a for a, b in valid)
         hi = max(b for a, b in valid)
         value = query.filter_value
+        if query.aggregation_method == "mean":
+            # Leave borderline decisions to the final numerical comparison.
+            if any(math.isclose(v, value, rel_tol=FILTER_RTOL) for v in (lo, hi)):
+                continue
         possible = {
             "lt": lo < value, "le": lo <= value, "gt": hi > value, "ge": hi >= value,
             "eq": lo <= value <= hi, "ne": lo != value or hi != value,
@@ -365,7 +382,7 @@ def _compute_result(query, group, settings, layout):
     if "crs" in data.coords:
         data[query.variable].attrs["grid_mapping"] = "crs"
     if query.function.startswith("find-"):
-        valid = np.isfinite(result) & OPERATIONS[query.predicate](result, query.filter_value)
+        valid = _filter_values(query, result)
         if series:
             data = data.isel(timestamp=valid)
         else:

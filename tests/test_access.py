@@ -576,3 +576,68 @@ def test_different_variable_cannot_register_another_grid_for_same_domain(tmp_pat
     with pytest.raises(ValueError, match="canonical grid"):
         batch(s, tmp_path / "second", DATES, 1, levels((1, "day")), variable="p", lon=20)
     assert s.product_index.read_bytes() == before
+
+
+def test_unpublished_combined_summary_is_invalidated_before_recombination(tmp_path):
+    from storage.ingest_data.combine_data import combine_data
+
+    settings = combined_settings(tmp_path)
+    settings.combined_dataset["levels"] = levels((1, "year"))
+    dates = pd.date_range("2020-01-01", periods=2, freq="D")
+    for dataset, value in (("a", 2), ("b", 6)):
+        batch(settings, tmp_path / dataset, dates, value, levels((1, "day")),
+              dataset=dataset, cadence="1D")
+    q = query(repository="polaris", dataset="combined", time_unit="Day", time_end="2020-01-02")
+    np.testing.assert_allclose(execute_query(q, settings).groups[0].data.temp, [4, 4])
+
+    # Model the interval between source publication and the post-ingestion run.
+    settings.combined_dataset["enabled"] = False
+    batch(settings, tmp_path / "replace", dates[:1], 14, levels((1, "day")), cadence="1D")
+    settings.combined_dataset["enabled"] = True
+    result = execute_query(q, settings).groups[0]
+    np.testing.assert_allclose(result.data.temp, [10, 4])
+    assert sum(pid.startswith("support-local-") for pid in result.source.partition_ids) == 1
+    combine_data(settings=settings)
+    result = execute_query(q, settings).groups[0]
+    np.testing.assert_allclose(result.data.temp, [10, 4])
+    assert all(not pid.startswith("support-local-") for pid in result.source.partition_ids)
+
+
+def test_find_threshold_is_stable_across_weighted_reductions_and_pruning(tmp_path):
+    settings = settings_for_access(tmp_path)
+    values = np.full((24, 3, 3), 25.)
+    values[:, 0, 0] += 1e-9
+    values[:, 1, 1] -= 1e-9
+    batch(settings, tmp_path / "source", DATES, values, ALL)
+    for end in ("00", "23"):
+        for predicate, count in {"eq": 7, "ne": 2, "ge": 8, "gt": 1, "le": 8, "lt": 1}.items():
+            q = query(function="find-area", predicate=predicate, filter_value=25.,
+                      time_end=f"2020-01-01T{end}")
+            assert execute_query(q, settings).groups[0].data.sizes["cell"] == count
+
+
+def test_retained_statistics_are_filtered_by_bucket_and_calendar_month(tmp_path):
+    settings = settings_for_access(tmp_path)
+    for tag, bounds in [("west", (0, 0, 4, 4)), ("east", (0, 4, 4, 8))]:
+        ingest(settings, tmp_path, crop(tmp_path, tag, bounds, DATES,
+                                         policy=levels((1, "year"))))
+    ingest(settings, tmp_path, crop(tmp_path, "feb", (0, 0, 4, 4), DATES + pd.Timedelta(days=31),
+                                     policy=levels((1, "year"))))
+    q = query(variable="rain", time_unit="Day", function="get-data",
+              region=dict(west=56, east=59, south=0, north=3))
+    group, = plan_query(q, settings).block_groups
+    tile, = group.blocks
+    assert tile["support"] and tile["month"] == "2020-01"
+    assert tile["grid_x_stop"] == 4
+    np.testing.assert_allclose(execute_query(q, settings).groups[0].data.rain[0],
+                               np.arange(96.).reshape(8, 12)[:4, :4] * 24)
+
+
+def test_hourly_lookup_crosses_file_and_year_boundaries(tmp_path):
+    settings = settings_for_access(tmp_path)
+    times = pd.date_range("2020-12-31", periods=48, freq="h")
+    batch(settings, tmp_path / "a", times, np.arange(48)[:, None, None], levels((1, "hour")))
+    q = query(time_start="2020-12-31T22", time_end="2021-01-01T01")
+    group = execute_query(q, settings).groups[0]
+    assert not group.miss_set
+    np.testing.assert_allclose(group.data.temp, [22, 23, 24, 25])

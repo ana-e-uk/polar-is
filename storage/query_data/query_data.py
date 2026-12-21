@@ -190,6 +190,27 @@ def available_additional_parameters(
     return {name: tuple(options) for name, options in parameters.items()}
 
 
+def available_combined_variants(settings):
+    """Share physical selectors across the catalog and queries, even before combination."""
+    from storage.ingest_data.incremental import combination_parameters
+
+    variants = {}
+
+    def include(entry, variables):
+        parameters = combination_parameters(entry)
+        for variable in variables:
+            choices = variants.setdefault(variable, [])
+            if parameters not in choices:
+                choices.append(parameters)
+
+    for row in _read_jsonl(settings.datasets_catalog):
+        include(row, row["variables"])
+    for source in settings.access.get("combined_sources", []):
+        definition = settings.name_docs.get(source["repository"], {}).get(source["dataset"], {})
+        include(source, definition.get("variables", {}).values())
+    return variants
+
+
 def _normalize_region(value: Any) -> BoundingBox:
     if not isinstance(value, Mapping):
         raise ValueError("region must contain west, east, south, and north")
@@ -344,12 +365,7 @@ def normalize_query(
         raise ValueError("additional_parameters must be a dictionary")
     combined = settings.combined_dataset
     if (repository, dataset) == (combined.get("repository"), combined.get("dataset")):
-        from storage.ingest_data.incremental import combination_parameters
-
-        variants = [combination_parameters(row) for row in _read_jsonl(settings.datasets_catalog)
-                    if variable in row["variables"]]
-        variants.extend(combination_parameters(source)
-                        for source in settings.access.get("combined_sources", []))
+        variants = available_combined_variants(settings).get(variable)
         if variants and dict(additional_parameters) not in variants:
             raise ValueError("Specify the physical parameters of one Combined variant")
     else:
@@ -581,6 +597,16 @@ def _plan(query, settings, *, refine=True, approximate=False):
     buckets = _overlapping_base_buckets(q.region, settings)
     stop = query_stop(q)
     matches, lookups = [], {}
+
+    def windows_for(record):
+        """Apply the same bucket filter to published products and retained statistics."""
+        gid = record["grid_id"]
+        if gid not in lookups:
+            rows = _read_jsonl(settings.bucket_lookup_dir / f"{gid}.jsonl")
+            lookups[gid] = [r for r in rows if r["bucket_id"] in buckets]
+        return [window for lookup in lookups[gid]
+                if (window := _intersect_window(record, lookup, q.coarseness_factor))]
+
     for record in index:
         variant = variants.get(record["dataset_variant_id"])
         if not variant or record["variable"] != q.variable or record.get("stale"):
@@ -595,16 +621,7 @@ def _plan(query, settings, *, refine=True, approximate=False):
         end = datetime.fromisoformat(record["time_end"])
         if start >= stop or _next_time_label(end, resolution) <= q.time_start:
             continue
-        gid = record["grid_id"]
-        if gid not in lookups:
-            lookups[gid] = _read_jsonl(settings.bucket_lookup_dir / f"{gid}.jsonl")
-        windows = []
-        for lookup in lookups[gid]:
-            if lookup["bucket_id"] in buckets:
-                window = _intersect_window(record, lookup, q.coarseness_factor)
-                if window:
-                    windows.append(window)
-        if windows:
+        if windows := windows_for(record):
             matches.append(dict(
                 record, repository=q.repository, dataset=q.dataset,
                 additional_parameters=q.additional_parameters,
@@ -627,7 +644,9 @@ def _plan(query, settings, *, refine=True, approximate=False):
         # Prefer published products, then retained statistics for the same dataset.
         groups, coverage = refine_matches()
         if needs_data():
-            extra = list(retained_blocks(q, settings, index))
+            extra = [dict(row, query_windows=windows)
+                     for row in retained_blocks(q, settings, index)
+                     if (windows := windows_for(row))]
             if extra:
                 matches.extend(extra)
                 groups, coverage = refine_matches()

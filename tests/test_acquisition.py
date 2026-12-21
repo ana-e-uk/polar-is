@@ -572,13 +572,16 @@ def test_monitor_charges_shared_transfer_once_and_unions_retention_levels(servic
 
 
 def test_seam_and_single_row_acquisition_contains_no_extra_cells(service):
-    _, settings, cds = service
+    client, settings, cds = service
     q = remote_query(region=dict(west=-.25, east=.25, south=20, north=20.01))
     plan = plan_download(q, settings)
     areas = [r["parameters"]["area"] for r in plan["requests"]]
     assert areas == [[20, 0, 20, .25], [20, 359.75, 20, 359.75]]
     assert sum(r["observations"] for r in plan["requests"]) == 3 * 24
+    assert client.get("/api/availability").json()["rows"] == []
     acquire(q, plan, settings)
+    row, = client.get("/api/availability").json()["rows"]
+    assert row["region"] == dict(west=-.25, east=.25, south=20, north=20)
     assert len(cds.calls) == 2
     assert plan_download(q, settings) is None
     assert execute_query(q, settings).groups[0].data["2m_temperature"].item() == 1

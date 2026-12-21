@@ -27,7 +27,8 @@ from polaris.services.result_serializer import (
     grid_mapping as _grid_mapping,
 )
 from storage.ingest_data.publication import store_snapshot
-from storage.query_data.query_data import TIME_UNITS
+from storage.query_data.layout import _load_grid
+from storage.query_data.query_data import TIME_UNITS, _read_jsonl, available_combined_variants
 
 
 class RegionRequest(BaseModel):
@@ -140,36 +141,18 @@ def api_settings() -> Settings:
     return get_settings()
 
 
-def _display_bounds(west: float, east: float) -> tuple[float, float]:
-    """Convert one storage-longitude envelope to a readable UI envelope."""
-    if east - west >= 359:
-        return -180.0, 180.0
-    if west >= 180:
-        return west - 360, east - 360
-    if east <= 180:
-        return west, east
-    return -180.0, 180.0
-
-
 def _availability(settings: Settings) -> list[dict[str, Any]]:
     """Summarize dataset envelopes from the shared catalogs and index."""
     if not settings.product_index.is_file() or not settings.datasets_catalog.is_file():
         return []
 
-    def read_jsonl(path):
-        return [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-
     datasets = {
         record["dataset_variant_id"]: record
-        for record in read_jsonl(settings.datasets_catalog)
+        for record in _read_jsonl(settings.datasets_catalog)
     }
     grid_bounds: dict[tuple, dict[str, float]] = {}
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for record in read_jsonl(settings.product_index):
+    for record in _read_jsonl(settings.product_index):
         if record.get("stale"):
             continue
         dataset = datasets.get(record["dataset_variant_id"])
@@ -182,18 +165,18 @@ def _availability(settings: Settings) -> list[dict[str, Any]]:
             grid_path = settings.grids_dir / f"{grid_id}.nc"
             if not grid_path.is_file():
                 continue
-            import xarray as xr
-
-            with xr.open_dataset(grid_path) as grid:
-                grid = grid.isel(y=slice(window[1], window[2]), x=slice(window[3], window[4]))
-                latitude = grid["latitude"].values
-                longitude = grid["longitude"].values % 360
-                grid_bounds[window] = {
-                    "west": float(longitude.min()),
-                    "east": float(longitude.max()),
-                    "south": float(latitude.min()),
-                    "north": float(latitude.max()),
-                }
+            grid = _load_grid(grid_path).isel(
+                y=slice(window[1], window[2]), x=slice(window[3], window[4])
+            )
+            latitude = grid.latitude.values
+            # Convert before taking the envelope so -0.25 to 0.25 stays local.
+            longitude = (grid.longitude.values + 180) % 360 - 180
+            grid_bounds[window] = {
+                "west": float(longitude.min()),
+                "east": float(longitude.max()),
+                "south": float(latitude.min()),
+                "north": float(latitude.max()),
+            }
         bounds = grid_bounds[window]
         parameters = dataset.get("additional_parameters") or {}
         variable_metadata = dataset.get("variables", {}).get(record["variable"], {})
@@ -237,7 +220,9 @@ def _availability(settings: Settings) -> list[dict[str, Any]]:
 
     rows = []
     for row in grouped.values():
-        west, east = _display_bounds(row["region"]["west"], row["region"]["east"])
+        west, east = row["region"]["west"], row["region"]["east"]
+        if east - west >= 359:
+            west, east = -180.0, 180.0
         row["region"]["west"] = round(west, 3)
         row["region"]["east"] = round(east, 3)
         row["region"]["south"] = round(row["region"]["south"], 3)
@@ -265,39 +250,15 @@ def _catalog(settings: Settings) -> dict[str, Any]:
     available_products: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
     combined = settings.combined_dataset
     combined_key = (combined.get("repository"), combined.get("dataset"))
-    physical_variants = {}
-    if settings.datasets_catalog.is_file() and settings.product_index.is_file():
-        dataset_variants = {
-            record["dataset_variant_id"]: record
-            for record in (
-                json.loads(line)
-                for line in settings.datasets_catalog.read_text(
-                    encoding="utf-8"
-                ).splitlines()
-                if line.strip()
-            )
-        }
-        for entry in dataset_variants.values():
-            if (entry["repository"], entry["dataset"]) == combined_key:
-                for variable in entry["variables"]:
-                    physical_variants.setdefault(variable, []).append(entry["additional_parameters"])
-        for line in settings.product_index.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            product = json.loads(line)
-            if product.get("stale"):
-                continue
-            dataset = dataset_variants.get(product["dataset_variant_id"])
-            if dataset is None:
-                continue
-            key = (dataset["repository"], dataset["dataset"])
-            available_products.setdefault(key, set()).add(
-                (
-                    product["variable"],
-                    product["temporal_resolution"],
-                    int(product["coarseness_factor"]),
-                )
-            )
+    variants = {r["dataset_variant_id"]: r for r in _read_jsonl(settings.datasets_catalog)}
+    for product in _read_jsonl(settings.product_index):
+        dataset = variants.get(product["dataset_variant_id"])
+        if product.get("stale") or dataset is None:
+            continue
+        key = (dataset["repository"], dataset["dataset"])
+        available_products.setdefault(key, set()).add(
+            (product["variable"], product["temporal_resolution"], int(product["coarseness_factor"]))
+        )
     repositories = []
     for repository_name, dataset_definitions in settings.name_docs.items():
         datasets = []
@@ -327,7 +288,7 @@ def _catalog(settings: Settings) -> dict[str, Any]:
                 }
             )
             if (repository_name, dataset_name) == combined_key:
-                datasets[-1]["variants_by_variable"] = physical_variants
+                datasets[-1]["variants_by_variable"] = available_combined_variants(settings)
         repositories.append(
             {
                 "name": repository_name,

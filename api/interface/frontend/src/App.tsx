@@ -93,10 +93,13 @@ export default function App() {
       additional_parameters: { ...form.additional_parameters },
     };
     try {
-      const next = await runQuery(submittedForm, setJobStatus);
-      setResult(next);
+      const { result, downloaded } = await runQuery(submittedForm, setJobStatus);
+      setResult(result);
       setResultQuery(submittedForm);
       setShowMap(false);
+      if (downloaded) {
+        fetchCatalog().then(setCatalog).catch(() => setError("Reload to refresh the dataset catalog."));
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The query could not be completed.");
     } finally {
@@ -122,7 +125,7 @@ export default function App() {
 
   async function openAvailability() {
     setShowAvailability(true);
-    if (availability.length) return;
+    setAvailability([]);
     setAvailabilityLoading(true);
     setAvailabilityError("");
     try {

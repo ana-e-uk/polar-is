@@ -31,7 +31,8 @@ export async function fetchServiceStatus(): Promise<ServiceStatus> {
 export async function runQuery(
   form: QueryForm,
   onProgress?: (message: string) => void,
-): Promise<QueryResult> {
+): Promise<{ result: QueryResult; downloaded: boolean }> {
+  let downloaded = false;
   const isFilter = form.function === "find-time" || form.function === "find-area";
   const payload = {
     ...form,
@@ -74,6 +75,7 @@ export async function runQuery(
         ...p.review,
       ].join("\n");
       const accept = !p.unavailable_reason && p.records.length > 0 && window.confirm(details);
+      downloaded = accept;
       const estimate = !accept && window.confirm(
         (p.unavailable_reason ?? "Download declined.") + "\nUse labelled coarse estimates where available? Cancel for available results only."
       );
@@ -83,7 +85,7 @@ export async function runQuery(
       }));
       continue;
     }
-    if (job.status === "completed" && job.result) return job.result;
+    if (job.status === "completed" && job.result) return { result: job.result, downloaded };
     if (job.status === "failed" || job.status === "cancelled" || job.status === "expired") {
       throw new Error(job.error?.message ?? `Query job ${job.status}`);
     }
