@@ -264,7 +264,7 @@ def test_automatic_combination_reuses_days_and_rebuilds_only_changed_inputs(tmp_
     factor = 24 if variable == "p" else 1
     values = values_from_statistics(product, rows[0]["aggregation"])
     assert values[0, 1, 1].item() == pytest.approx(3 * factor)
-    assert values[0, 0, 0].item() == pytest.approx(2 * factor)
+    assert np.isnan(values[0, 0, 0].item())
     assert product.source_count[0, 0, 0] == 1
     assert product.source_count[1, 0, 0] == 2
     from storage.ingest_data import combine_data as module
@@ -344,7 +344,8 @@ def test_remapping_method_and_distinct_spatial_coverage(tmp_path, variable, meth
     settings.combined_dataset["enabled"] = True
     output = combine_data(settings=settings, regrid=shifted)
     product = read_product(settings, output[0])
-    assert product.source_count[0, 0].values.tolist() == [1, 2, 2]
+    assert output[0]["grid_x_start"] == 1
+    assert product.source_count[0, 0].values.tolist() == [2, 2]
     assert (spatial_coverage_percent(product, output[0]) == 100).all()
     assert not combine_data(
         settings=settings, regrid=lambda *args: pytest.fail("already processed")
@@ -575,7 +576,7 @@ def test_three_hour_combination_checks_each_cell_against_coverage_threshold(tmp_
     combined = read_product(settings, row)
     result = values_from_statistics(combined, row["aggregation"])
     assert result[0, 0, 0].item() == pytest.approx(3)
-    assert result[0, 1, 1].item() == pytest.approx(1)
+    assert np.isnan(result[0, 1, 1].item())
     assert combined.source_count[0, 0, 0] == 2
     assert combined.source_count[0, 1, 1] == 1
 

@@ -54,7 +54,27 @@ supported_coarseness_factors: [1, 2, 4]
 
 # Query operations are independent of the managed variable aggregation.
 supported_query_functions: [timeseries, heatmap, find-time, find-area, get-data]
-function_aggregation_methods: [mean, min, max]
+function_aggregation_methods: [mean, min, max, sum]
+
+# Use the capacity of the volume holding storage/data unless a byte total is supplied.
+access:
+  total_storage_bytes: null
+  storage_limit_percent: 75   # Share of total capacity for managed Polaris data.
+  download_limit_percent: 10        # Monitor and ordinary ingestion, per batch.
+  query_download_limit_percent: 20  # Interactive share of capacity minus managed bytes.
+  half_life_days: 30
+  netcdf_reads:
+    small_bytes: 262144        # Read small fields in a single call.
+    max_slice_bytes: 33554432  # Upper bound on one decoded slice.
+    dense_fraction: 0.75       # Fraction of values or chunks within a bounding box.
+  combined_sources: []
+  # First-download defaults. Registered variable policies take precedence.
+  aggregation:
+    era5_single_level:
+      average: [sea_surface_temperature, 2m_temperature, ice_temperature_layer_1, ice_temperature_layer_2, ice_temperature_layer_3, ice_temperature_layer_4, snow_depth, surface_pressure, temperature_of_snow_layer]
+      accumulated: [snowfall, snowmelt, total_precipitation]
+    carra_height:
+      average: [temperature, pressure]
 
 ############ dictionaries ###########
 name_docs: {

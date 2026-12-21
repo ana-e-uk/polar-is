@@ -33,6 +33,23 @@ def _parameters(values: list[str]) -> dict[str, Any]:
     return parameters
 
 
+def confirm_download(proposal):
+    """Show provider extents and require an explicit choice before transfer."""
+    print(proposal["message"])
+    print(f"{proposal['missing']} missing positions or intervals")
+    print(f"Estimated transfer {proposal['download_bytes']:,} bytes, "
+          f"estimated storage {proposal['storage_bytes']:,} bytes")
+    for line in proposal["review"]:
+        print(line)
+    if proposal["unavailable_reason"]:
+        print(proposal["unavailable_reason"])
+    elif proposal["records"] and input("Download these data? [y/N] ").strip().lower() in ("y", "yes"):
+        return "download"
+    if input("Allow labelled coarse estimates? [y/N] ").strip().lower() in ("y", "yes"):
+        return "estimate"
+    return "decline"
+
+
 class PolarIsCLI(cmd.Cmd):
     intro = "Polar-is remote CLI. Type help or ? to list commands."
     prompt = "Polar-is $ "
@@ -184,12 +201,15 @@ class PolarIsCLI(cmd.Cmd):
         print(f"Submitted job {job_id}")
         completed = self.client.wait_for_job(
             job_id,
+            on_approval=confirm_download,
             on_status=lambda state, ahead: print(
                 f"  queued ({ahead} job{'s' if ahead != 1 else ''} ahead)"
                 if state == "queued" and ahead is not None
                 else f"  {state}"
             ),
         )
+        for warning in completed.get("result", {}).get("warnings", []):
+            print(warning)
         groups = completed.get("groups", [])
         if not groups:
             print("The query completed but returned no matching result groups.")

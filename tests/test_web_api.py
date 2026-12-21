@@ -539,3 +539,43 @@ def test_full_global_queue_returns_friendly_response(tmp_path, monkeypatch):
         job_service.max_active_jobs = previous_capacity
         app.dependency_overrides.clear()
         job_service.clear()
+
+
+@pytest.mark.parametrize("function,threshold,expected", [
+    ("find-time", 280, [282]), ("find-time", 500, []),
+    ("find-area", 280, [281]), ("find-area", 500, []),
+])
+def test_filtered_outputs_include_only_passing_positions(tmp_path, function, threshold, expected):
+    settings = _settings(tmp_path)
+    app.dependency_overrides[api_settings] = lambda: settings
+    job_service.clear()
+    try:
+        client = TestClient(app)
+        query = dict(_query(), function=function, predicate="gt", filter_value=threshold)
+        response = client.post("/api/v1/jobs", json=dict(
+            query=query, outputs=["plot-json", "png", "netcdf"],
+        ))
+        job = _wait_for_job(client, response.json()["job_id"])
+        assert job["status"] == "completed", job
+        group = job["groups"][0]
+        payload = client.get(group["plot_json_url"]).json()
+        assert payload == job["result"]["groups"][0]
+        data = payload["data"]
+        assert data["values"] == expected
+        assert "matches" not in data
+        assert payload["coverage"]["spatial_percent"] == [100] * len(expected)
+        if function == "find-area":
+            assert data["latitudes"] == [10] * len(expected)
+            assert data["longitudes"] == [20] * len(expected)
+            assert data["grid_x_indices"] == data["grid_y_indices"] == [0] * len(expected)
+        else:
+            assert len(data["timestamps"]) == len(expected)
+        assert client.get(group["png_url"]).content.startswith(b"\x89PNG")
+        path = tmp_path / "result.nc"
+        path.write_bytes(client.get(group["data_url"]).content)
+        with xr.open_dataset(path) as ds:
+            assert "matches" not in ds
+            assert ds.sea_surface_temperature.values.tolist() == expected
+    finally:
+        app.dependency_overrides.clear()
+        job_service.clear()

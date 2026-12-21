@@ -189,12 +189,16 @@ def test_executor_computes_all_four_derived_functions(tmp_path):
     find_time = execute_query(
         _query("find-time", predicate="gt", filter_value=8), settings
     ).groups[0].data
-    np.testing.assert_array_equal(find_time["matches"], [False, True])
+    assert "matches" not in find_time
+    np.testing.assert_array_equal(find_time.sea_surface_temperature, [11])
+    assert find_time.get_index("timestamp")[0] == pd.Timestamp("2020-01-02")
 
     find_area = execute_query(
         _query("find-area", predicate="ge", filter_value=5), settings
     ).groups[0].data
-    np.testing.assert_array_equal(find_area["matches"], [[False, True]])
+    assert "matches" not in find_area
+    np.testing.assert_array_equal(find_area.sea_surface_temperature, [12])
+    np.testing.assert_array_equal(find_area.grid_x, [1])
 
 
 def test_executor_refines_bucket_window_and_removes_empty_edges(tmp_path):

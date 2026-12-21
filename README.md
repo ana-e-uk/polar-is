@@ -37,9 +37,12 @@ Run `help` or `?` to see a list of commands. See command-line [docs](api/documen
 ## Supported queries
 A query can be made using the CLI and the web interface.
 
-Queries answered from *data already in POLARIS* will be interactive. 
-
-Queries needing *data **not in** POLARIS* must first download data and will take a variable amount of time.
+Select one dataset, its required parameters and a canonical variable. POLARIS
+chooses the coarsest stored products that can answer the operation correctly
+and resamples finer cells where needed. If some data are unavailable, review
+the proposed provider request before downloading. You can also use available
+results alone or explicitly allow labelled coarse estimates. See the
+[access policy and query monitor](storage/README.md#query-access).
 
 **Functions:**
 
@@ -48,8 +51,8 @@ Queries needing *data **not in** POLARIS* must first download data and will take
 | `get-data` | Selected time × space data |
 | `timeseries` | Spatially collapses the region; one value per timestamp |
 | `heatmap` | Temporally collapses the interval; one value per cell |
-| `find-time` | Full timeseries plus a Boolean `matches` array |
-| `find-area` | Full heatmap plus a Boolean `matches` array |
+| `find-time` | Only passing timestamps and values |
+| `find-area` | Only passing cell coordinates and values |
 
 | **Query parameter** | **Example** |
 |---|---|
@@ -57,14 +60,13 @@ Queries needing *data **not in** POLARIS* must first download data and will take
 | Region | [min lat, max lat, min lon, max lon], Northern hemisphere [0,90,-180,180], Greenland [], ... |
 | Time interval | (2000, 2025), (1940-1995), (September 2005, March 2006), March 12, 1976, ... |
 | Region coarseness | also resolution: coarseness factor 1 (*source* resolution), coarseness factor 2, ... |
-| Time unit | also cadence, resolution: 10-minute, hourly, 3 houly, daily, monthly, yearly, ... |
+| Time unit | Source, Hour, Day, Month, Year |
 | Function | heatmap, timeseries, ... |
-| Aggregation method | mean, maximum, minimum |
-| **OPTIONAL** |  |
-| Predicate | >, <, =, ≠, ... |
-| Repository | Copernicus Climate Data Store, NASA EarthData, ... |
-| Dataset | ERA5, CARRA, WHOI, ... |
-| Dataset parameters | height, domain, ... |
+| Aggregation method | mean, sum, max, min |
+| Dataset | ERA5, CARRA, Combined |
+| Dataset parameters when applicable | height, region |
+| Repository if ambiguous | Copernicus Climate Data Store |
+| Predicate and threshold for find queries | > 281, ≤ 275 |
 
 ## Citations of data in POLARIS
 

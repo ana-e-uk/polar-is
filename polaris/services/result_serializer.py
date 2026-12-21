@@ -109,12 +109,8 @@ def serialize_plot_data(group: GroupResult, function: str) -> dict[str, Any]:
             "timestamps": _timestamps(data["timestamp"].values),
             "values": _values(data, variable),
         }
-        if "matches" in data:
-            payload["matches"] = [bool(value) for value in data["matches"].values]
-            payload["predicate"] = data["matches"].attrs.get("predicate")
-            payload["filter_value"] = _json_number(
-                data["matches"].attrs.get("filter_value")
-            )
+        if function.startswith("find-"):
+            payload.update(predicate=data.attrs["predicate"], filter_value=data.attrs["filter_value"])
         return payload
     if function in {"heatmap", "find-area"}:
         latitude, longitude = xr.broadcast(data["latitude"], data["longitude"])
@@ -133,12 +129,8 @@ def serialize_plot_data(group: GroupResult, function: str) -> dict[str, Any]:
             payload["projection_x"] = _numeric_coordinate(data, "projection_x")
         if "projection_y" in data.coords:
             payload["projection_y"] = _numeric_coordinate(data, "projection_y")
-        if "matches" in data:
-            payload["matches"] = np.asarray(data["matches"].values, dtype=bool).tolist()
-            payload["predicate"] = data["matches"].attrs.get("predicate")
-            payload["filter_value"] = _json_number(
-                data["matches"].attrs.get("filter_value")
-            )
+        if function.startswith("find-"):
+            payload.update(predicate=data.attrs["predicate"], filter_value=data.attrs["filter_value"])
         return payload
     return {
         "kind": "get-data",
@@ -169,6 +161,8 @@ def serialize_group(
         "coverage": {
             "hit_count": len(group.hit_set),
             "miss_count": len(group.miss_set),
+            "spatial_percent": _json_array(group.data.spatial_coverage_percent.values),
+            "estimated": _json_array(group.data.estimated.values) if "estimated" in group.data else None,
         },
         "grid": dataset_definition.get("grid"),
         "grid_mapping": grid_mapping(group.data, group.source.variable),

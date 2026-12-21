@@ -26,6 +26,7 @@ from polaris.services.cleanup import cleanup_stale_outputs
 from polaris.services.result_serializer import (
     grid_mapping as _grid_mapping,
 )
+from storage.ingest_data.publication import store_snapshot
 from storage.query_data.query_data import TIME_UNITS
 
 
@@ -56,6 +57,12 @@ class QueryRequest(BaseModel):
     additional_parameters: dict[str, Any] = Field(default_factory=dict)
     predicate: str | None = None
     filter_value: float | None = None
+
+
+class DownloadDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: str
+    decision: str
 
 
 class JobRequest(BaseModel):
@@ -160,29 +167,34 @@ def _availability(settings: Settings) -> list[dict[str, Any]]:
         record["dataset_variant_id"]: record
         for record in read_jsonl(settings.datasets_catalog)
     }
-    grid_bounds: dict[str, dict[str, float]] = {}
+    grid_bounds: dict[tuple, dict[str, float]] = {}
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for record in read_jsonl(settings.product_index):
+        if record.get("stale"):
+            continue
         dataset = datasets.get(record["dataset_variant_id"])
         if dataset is None:
             continue
         grid_id = record["grid_id"]
-        if grid_id not in grid_bounds:
+        window = (grid_id, record["grid_y_start"], record["grid_y_stop"],
+                  record["grid_x_start"], record["grid_x_stop"])
+        if window not in grid_bounds:
             grid_path = settings.grids_dir / f"{grid_id}.nc"
             if not grid_path.is_file():
                 continue
             import xarray as xr
 
             with xr.open_dataset(grid_path) as grid:
+                grid = grid.isel(y=slice(window[1], window[2]), x=slice(window[3], window[4]))
                 latitude = grid["latitude"].values
                 longitude = grid["longitude"].values % 360
-                grid_bounds[grid_id] = {
+                grid_bounds[window] = {
                     "west": float(longitude.min()),
                     "east": float(longitude.max()),
                     "south": float(latitude.min()),
                     "north": float(latitude.max()),
                 }
-        bounds = grid_bounds[grid_id]
+        bounds = grid_bounds[window]
         parameters = dataset.get("additional_parameters") or {}
         variable_metadata = dataset.get("variables", {}).get(record["variable"], {})
         source_resolution = variable_metadata.get("source_temporal_resolution")
@@ -251,6 +263,9 @@ def _availability(settings: Settings) -> list[dict[str, Any]]:
 def _catalog(settings: Settings) -> dict[str, Any]:
     repository_titles = settings.frontend_titles.get("repository", {})
     available_products: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+    combined = settings.combined_dataset
+    combined_key = (combined.get("repository"), combined.get("dataset"))
+    physical_variants = {}
     if settings.datasets_catalog.is_file() and settings.product_index.is_file():
         dataset_variants = {
             record["dataset_variant_id"]: record
@@ -262,10 +277,16 @@ def _catalog(settings: Settings) -> dict[str, Any]:
                 if line.strip()
             )
         }
+        for entry in dataset_variants.values():
+            if (entry["repository"], entry["dataset"]) == combined_key:
+                for variable in entry["variables"]:
+                    physical_variants.setdefault(variable, []).append(entry["additional_parameters"])
         for line in settings.product_index.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             product = json.loads(line)
+            if product.get("stale"):
+                continue
             dataset = dataset_variants.get(product["dataset_variant_id"])
             if dataset is None:
                 continue
@@ -305,6 +326,8 @@ def _catalog(settings: Settings) -> dict[str, Any]:
                     ],
                 }
             )
+            if (repository_name, dataset_name) == combined_key:
+                datasets[-1]["variants_by_variable"] = physical_variants
         repositories.append(
             {
                 "name": repository_name,
@@ -359,14 +382,16 @@ def api_identity(
 
 @app.get("/api/catalog")
 def get_catalog(settings: Settings = Depends(api_settings)) -> dict[str, Any]:
-    return _catalog(settings)
+    with store_snapshot(settings):
+        return _catalog(settings)
 
 
 @app.get("/api/availability")
 def get_availability(
     settings: Settings = Depends(api_settings),
 ) -> dict[str, Any]:
-    return {"rows": _availability(settings)}
+    with store_snapshot(settings):
+        return {"rows": _availability(settings)}
 
 
 @app.post("/api/v1/jobs", status_code=status.HTTP_202_ACCEPTED)
@@ -412,6 +437,23 @@ def get_job(
     identity: ApiIdentity = Depends(api_identity),
 ) -> dict[str, Any]:
     return job_service.response(_owned_job(job_id, identity.owner))
+
+
+@app.post("/api/v1/jobs/{job_id}/decision", status_code=202)
+def decide_download(
+    job_id: str,
+    request: DownloadDecision,
+    identity: ApiIdentity = Depends(api_identity),
+    settings: Settings = Depends(api_settings),
+):
+    """Bind approval to the exact proposal shown to the job owner."""
+    _owned_job(job_id, identity.owner)
+    try:
+        job = job_service.decide(job_id, identity.owner, request.proposal_id,
+                                 request.decision, settings)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return job_service.response(job)
 
 
 @app.delete("/api/v1/jobs/{job_id}")

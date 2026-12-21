@@ -25,7 +25,7 @@ from storage.catalog import (
     GridCatalogRecord,
     ProductIndexRecord,
 )
-from storage.grid_topology import add_grid_topology, canonical_grid_id
+from storage.grid_topology import add_grid_topology, canonical_grid_id, domain_key
 from storage.hierarchy import normalize_temporal_resolution, product_policy
 from storage.ingest_data.aggregate_data import (
     aggregate_standardized_metadata,
@@ -535,10 +535,7 @@ def check_data(
         (dataset_variant_identity(row)[0], row["variable"]): row["phase_seconds"]
         for row in support
     }
-    grids = {
-        (dataset_variant_identity(row)[0], row["variable"]): row["grid_id"]
-        for row in support
-    }
+    grids = {domain_key(row): row["grid_id"] for row in support}
     new_times = {}
     record_keys = []
 
@@ -594,8 +591,8 @@ def check_data(
 
                 cadence = normalize_temporal_resolution(record["temporal_resolution"])
                 key = dataset_variant_identity(record)[0], variable
-                if grids.setdefault(key, grid_id) != grid_id:
-                    raise ValueError("Inconsistent canonical grid for this variable")
+                if grids.setdefault(domain_key(record), grid_id) != grid_id:
+                    raise ValueError("Inconsistent canonical grid for this dataset domain")
                 record_keys.append(key)
                 known[key] = variable_metadata(
                     dict(
@@ -806,6 +803,7 @@ def _ingest_data_unlocked(
         if data_to_manage
         else settings.products_dir.parent / "data_to_manage.json"
     )
+    transfer_sizes = {}
     if request_path.exists():
         requests = _read_data_to_manage(request_path)
         for i, request in enumerate(requests, 1):
@@ -819,7 +817,7 @@ def _ingest_data_unlocked(
                 retrieve_requests,
             )
 
-            retrieve_requests(remote, settings)
+            retrieve_requests(remote, settings, transfer_sizes=transfer_sizes)
 
     policies = {}
     with downloaded_manifest_lock(settings.downloaded_data_):
@@ -869,6 +867,7 @@ def _ingest_data_unlocked(
     return {
         "input_records": len(records),
         "input_bytes": input_bytes,
+        "transferred_bytes": sum(transfer_sizes.values()),
         **result,
     }
 

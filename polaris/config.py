@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -37,6 +37,7 @@ class Settings:
     # dictionaries
     name_docs: dict
     frontend_titles: dict
+    access: dict = field(default_factory=dict)
 
 
 @lru_cache
@@ -87,5 +88,6 @@ def get_settings() -> Settings:
         supported_query_functions=tuple(raw["supported_query_functions"]),
         function_aggregation_methods=tuple(raw["function_aggregation_methods"]),
         name_docs=raw.get("name_docs", {}),
+        access=raw.get("access", {}),
         frontend_titles=raw.get("frontend_titles", {}),
     )

@@ -1,6 +1,7 @@
 """Exercise the provider boundary without credentials or network calls."""
 
 import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -75,20 +76,23 @@ class FakeCDS:
         if len(self.calls) == self.fail_at:
             raise RuntimeError("download interrupted")
         start = "-".join(params[k][0] for k in ("year", "month", "day"))
-        hours = 23 if self.incomplete else 24
+        hours = 24 * len(params["day"]) - int(self.incomplete)
         times = pd.date_range(start, periods=hours, freq="h")
+        north, west, south, east = params.get("area", (20.25, 10, 20, 10.25))
+        latitude = np.arange(north, south-.125, -.25)
+        longitude = np.arange(west, east+.125, .25)
         ds = xr.Dataset(
             {
                 "t2m": (
                     ("valid_time", "latitude", "longitude"),
-                    np.ones((hours, 2, 2)),
+                    np.ones((hours, len(latitude), len(longitude))),
                     {"units": "K"},
                 )
             },
             coords={
                 "valid_time": times,
-                "latitude": np.arange(20.25, 19.99, -0.25),
-                "longitude": np.arange(10.0, 10.5, 0.25),
+                "latitude": latitude,
+                "longitude": longitude,
             },
         )
         return Mock(download=ds.to_netcdf)
@@ -141,6 +145,8 @@ def test_missing_global_era5_coverage_is_not_queued(tmp_path):
 
 def test_carra_grib_analysis_handoff(tmp_path, monkeypatch):
     """The GRIB decoder boundary is mocked, the NetCDF pipeline runs in full."""
+    from storage.grid_topology import CARRA_DOMAINS
+    monkeypatch.setitem(CARRA_DOMAINS, "west", (2, 2, *CARRA_DOMAINS["west"][2:]))
     settings = _settings(tmp_path)
     settings.name_docs = get_settings().name_docs
     request = remote(
@@ -184,12 +190,16 @@ def test_carra_grib_analysis_handoff(tmp_path, monkeypatch):
         return opener(path, **options)
 
     monkeypatch.setattr(xr, "open_dataset", open_raw)
-    monkeypatch.setitem(__import__("sys").modules, "cdsapi", Mock())
+    payload = b"mock provider GRIB file"
+    client = Mock()
+    client.retrieve.return_value.download.side_effect = lambda name: Path(name).write_bytes(payload)
+    monkeypatch.setitem(__import__("sys").modules, "cdsapi", Mock(Client=lambda: client))
     path = tmp_path / "carra.json"
     path.write_text(json.dumps(request))
     assert ingest_data(settings=settings, data_to_manage=path)["new_partitions"] == 1
     assert _read_jsonl(settings.grids_catalog)[0]["grid_type"] == "projected"
     assert _read_jsonl(settings.product_index)[0]["variable"] == "temperature"
+    assert _read_jsonl(settings.products_dir.parent / "transfers.jsonl")[0]["bytes"] == len(payload)
 
 
 def test_shifted_era5_download_extends_policy_and_preserves_daily_totals(tmp_path, monkeypatch):

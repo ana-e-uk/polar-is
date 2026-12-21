@@ -8,7 +8,8 @@ def _areas(bounds):
         yield None
         return
     west, east, south, north = bounds
-    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+    # A single native row or column has equal inclusive endpoints.
+    if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
         raise ValueError("Expected [west, east, south, north] in degrees")
 
     def align(low, high):

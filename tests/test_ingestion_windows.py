@@ -126,7 +126,7 @@ def test_combined_coverage_excludes_partial_tiles_and_untouched_bucket_cells(tmp
         actual[y, x] = product.source_count[0]
         covered[y, x] = spatial_coverage_percent(product, row)[0]
     expected = np.zeros((8, 12))
-    expected[:4, :8] = 1
+    expected[:4, 2:6] = 1
     np.testing.assert_array_equal(covered, expected * 100)
     expected[:4, 2:6] = 2
     np.testing.assert_array_equal(actual, expected)
@@ -150,7 +150,7 @@ def test_new_spatial_level_uses_original_indices_after_unaligned_crop(tmp_path):
     actual = np.concatenate([f.polaris_sum[0] for f in fields], axis=1)
     np.testing.assert_array_equal(actual, np.arange(96.).reshape(2, 4, 3, 4).sum((1, 3)) * 24)
     left = next(r for r in after.values() if r["grid_x_start"] == 0 and r["coarseness_factor"] == 2)
-    assert spatial_coverage_percent(read_product(settings, left), left)[0, 0, 0] == 25
+    assert spatial_coverage_percent(read_product(settings, left), left)[0, 0, 0] == 100
 
 
 def test_first_batch_infers_cadence_and_levels_across_shards(tmp_path):
@@ -186,11 +186,18 @@ def test_partial_cells_use_global_source_positions_and_distinct_acquisitions(tmp
     assert coarse.polaris_sum.item() == expected.sum()
     assert spatial_coverage_percent(coarse, rows[4]).item() == 50
 
-    # A complete finer download still leaves the first estimates and counts alone.
+    # Promote incomplete estimates, preserving the previously complete cell.
     full = crop(tmp_path, "full", (0, 0, 4, 4), dates, policy=levels((1, "hour")), delta=9)
     ingest(settings, tmp_path, full)
     for row in rows.values():
-        assert products(settings)[row["partition_id"]] == row
+        new = products(settings)[row["partition_id"]]
+        product = read_product(settings, new)
+        assert (spatial_coverage_percent(product, new) == 100).all()
+        if row["coarseness_factor"] == 2:
+            assert product.polaris_sum[0, 1, 1].item() == expected[1, 1]
+        else:
+            replacement = np.arange(96.).reshape(8, 12)[:4, :4] + 9
+            assert product.polaris_sum.item() == replacement.sum() * 24
 
 
 def test_newest_native_values_include_nan_without_changing_coarser_cells(tmp_path):

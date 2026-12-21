@@ -22,6 +22,8 @@ VARIANT_ID = "fedcba9876543210fedcba9876543210"
 
 def _query(**changes):
     query = {
+        "dataset": "carra_height",
+        "additional_parameters": {"height": "15m", "region": "west"},
         "variable": "sea_surface_temperature",
         "region": {"west": -50.12345, "east": 20.67891, "south": 40, "north": 80},
         "time_start": "2020-02",
@@ -55,7 +57,7 @@ def _settings(tmp_path, records):
                 "dataset_variant_id": VARIANT_ID,
                 "repository": "copernicusclimatedatastore",
                 "dataset": "carra_height",
-                "additional_parameters": {"height": "15m"},
+                "additional_parameters": {"height": "15m", "region": "west"},
                 "variables": {
                     "sea_surface_temperature": {
                         "units": "K",
@@ -109,7 +111,7 @@ def _partition(**changes):
     return record
 
 
-def test_normalizes_shared_query_without_source_filters():
+def test_query_requires_dataset_and_resolves_unambiguous_repository():
     result = normalize_query(_query())
     assert result.variable == "sea_surface_temperature"
     assert result.region == BoundingBox(309.877, 20.679, 40.0, 80.0)
@@ -117,7 +119,11 @@ def test_normalizes_shared_query_without_source_filters():
     assert result.time_end == datetime(2020, 3, 31, 23)
     assert result.coarseness_factor == 2
     assert result.time_unit == "Month"
-    assert result.repository is None
+    assert result.repository == "copernicusclimatedatastore"
+    with pytest.raises(ValueError, match="dataset"):
+        normalize_query(_query(dataset=None))
+    with pytest.raises(ValueError, match="parameters"):
+        normalize_query(_query(additional_parameters={"height": "15m"}))
 
 
 def test_find_query_normalizes_and_requires_predicate():
@@ -136,9 +142,9 @@ def test_planner_uses_shared_index_catalog_and_grid_lookup(tmp_path):
         _query(
             repository="copernicusclimatedatastore",
             dataset="carra_height",
-            additional_parameters={"height": "15m"},
+            additional_parameters={"height": "15m", "region": "west"},
         ),
-        settings,
+        settings, refine=False,
     )
 
     assert plan.requested_data_grid == RequestedDataGrid(2, "Month")
@@ -151,12 +157,15 @@ def test_planner_uses_shared_index_catalog_and_grid_lookup(tmp_path):
     assert "block_summary" not in plan.matching_blocks[0]
 
 
-def test_planner_requires_exact_product_and_reports_no_match(tmp_path):
+def test_metadata_filter_retains_other_levels_but_excludes_stale_products(tmp_path):
     settings = _settings(tmp_path, [_partition()])
-    plan = plan_query(_query(time_unit="Day", coarseness_factor=1), settings)
+    plan = plan_query(_query(time_unit="Day", coarseness_factor=1), settings, refine=False)
+    assert len(plan.matching_blocks) == 1
+    _write_jsonl(settings.product_index, [_partition(stale=True)])
+    plan = plan_query(_query(), settings)
     assert plan.matching_blocks == ()
     assert plan.coverage.warnings == (
-        "No matching product partitions exist at the exact requested grid.",
+        "No usable products overlap the requested region and time.",
     )
 
 
@@ -165,10 +174,10 @@ def test_source_filters_and_dataset_parameters_are_validated():
         _query(
             repository="copernicusclimatedatastore",
             dataset="carra_height",
-            additional_parameters={"height": "15m"},
+            additional_parameters={"height": "15m", "region": "west"},
         )
     )
-    assert result.additional_parameters == {"height": "15m"}
+    assert result.additional_parameters == {"height": "15m", "region": "west"}
     assert available_datasets(result.repository) == (
         "carra_height",
         "era5_single_level",

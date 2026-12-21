@@ -31,7 +31,8 @@ export POLARIS_JOB_WORKERS=2
 export POLARIS_MAX_ACTIVE_JOBS=10
 export POLARIS_MAX_QUEUED_PER_USER=100
 export POLARIS_RESULT_TTL_SECONDS=600
-export POLARIS_MAX_QUERY_DAYS=31
+export POLARIS_MAX_PLANNING_CELLS=1000000
+export POLARIS_MAX_INPUT_VALUES=20000000
 export POLARIS_MAX_SPATIAL_CELLS=25000
 export POLARIS_MAX_MATCHING_BLOCKS=100
 export POLARIS_MAX_RESULT_VALUES=500000
@@ -116,19 +117,57 @@ POLARIS_JOB_WORKERS             default 2
 POLARIS_MAX_QUEUED_PER_USER     default 3
 POLARIS_MAX_ACTIVE_JOBS         default 20
 POLARIS_RESULT_TTL_SECONDS      default 600
-POLARIS_MAX_QUERY_DAYS          default 31
-POLARIS_MAX_SPATIAL_CELLS       default 25000
-POLARIS_MAX_MATCHING_BLOCKS     default 100
-POLARIS_MAX_RESULT_VALUES       default 500000
+POLARIS_MAX_PLANNING_CELLS      default 2000000
+POLARIS_MAX_INPUT_VALUES        default 100000000
+POLARIS_MAX_SPATIAL_CELLS       default 250000
+POLARIS_MAX_MATCHING_BLOCKS     default 1000
+POLARIS_MAX_RESULT_VALUES       default 2000000
 POLARIS_MAX_RESULT_GROUPS       default 5
-POLARIS_MAX_OUTPUT_BYTES        default 52428800
+POLARIS_MAX_OUTPUT_BYTES        default 268435456
 ```
 
-Before a job enters the queue, Polar-is reads the storage index and estimates
-its spatial cells, time intervals, matching blocks, result values, and source
-groups. Requests over a configured limit are rejected without opening the
-matching NetCDF blocks. Repository and dataset filters remain optional, so one
-bounded request may still return several matching datasets.
+Before queueing, Polaris bounds the requested grid and number of space-time
+positions, then refines the plan using the index and coverage masks.
+When data are missing it estimates local reads and provider transfers separately.
+A download over budget leaves local and estimated results available. Input and
+output limits apply to the chosen plan. After acquisition Polaris plans again.
+
+### Handling unavailable data
+
+A job can enter `awaiting_approval` and release its worker. Display the
+proposal message and review lines, the estimated transfer and storage bytes
+and any `unavailable_reason`. The provider may require a full UTC day, a
+bounding rectangle, or a whole domain. The full provider parameters are in
+`proposal.requests`. For supported downloads, `proposal.limits` reports
+total capacity, current managed bytes, the storage cap and the allowance
+for this batch. See [how limits are calculated](../storage/README.md#storage-and-download-limits).
+Submit the choice to
+`POST /api/v1/jobs/{job_id}/decision` and continue polling the same job.
+
+```json
+{"proposal_id": "<proposal.id>", "decision": "download"}
+```
+
+- `download` checks the scope and limits again, queues the listed provider
+  requests, runs ingestion and combination, then replans once. A changed
+  proposal requires a fresh query. Disable download if the records list is
+  empty or `unavailable_reason` is set. Other choices remain available.
+- `decline` returns available values and coverage warnings. With no data the
+  result has an empty groups list.
+- `estimate` also allows labelled estimates for uncovered positions using a
+  parent product where available. It never downloads data.
+
+The job owner can cancel a pending job with `DELETE /api/v1/jobs/{job_id}`.
+An approval expires with the configured result TTL. Resuming a job does
+not create another query log entry. In anonymous mode all users share one
+identity. Use token mode where separate ownership is required.
+
+Find queries include only passing values and their coordinates, with no
+Boolean mask. A successful empty selection returns empty arrays. Inspect
+`coverage.spatial_percent`, `coverage.estimated`, hit and miss counts, and
+warnings for availability. Coverage counts refer to the requested grid
+before filtering. See the [storage guide](../storage/README.md#query-access)
+for aggregation, fallback and monitor policies.
 
 `GET /api/v1/status` is public and reports the access mode, running jobs,
 queued jobs, and shared queue capacity.

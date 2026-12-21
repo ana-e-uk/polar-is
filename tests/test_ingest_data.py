@@ -93,8 +93,8 @@ def _source_file(
         },
         coords={
             "time": pd.date_range("2020-01-01", periods=2, freq=frequency),
-            "latitude": [70.0, 71.0],
-            "longitude": [-10.0, -9.0],
+            "latitude": [70.0, 70.25],
+            "longitude": [-10.0, -9.75],
         },
     )
     data.to_netcdf(path)

@@ -10,6 +10,7 @@ export type Dataset = {
   display_name?: string | null;
   variables: string[];
   additional_parameters: Record<string, Array<string | number>>;
+  variants_by_variable?: Record<string, Record<string, string | number>[]>;
   temporal_sampling: string[];
   grid: GridDefinition | null;
   available_products?: AvailableProduct[];
@@ -81,13 +82,12 @@ type TimeData = {
   kind: "timeseries" | "find-time";
   timestamps: string[];
   values: Array<number | null>;
-  matches?: boolean[];
   predicate?: string;
   filter_value?: number;
 };
 
 type AreaData = {
-  kind: "heatmap" | "find-area";
+  kind: "heatmap";
   grid_id: string;
   latitudes: Array<Array<number | null>>;
   longitudes: Array<Array<number | null>>;
@@ -96,9 +96,20 @@ type AreaData = {
   projection_x?: Array<number | null>;
   projection_y?: Array<number | null>;
   values: Array<Array<number | null>>;
-  matches?: boolean[][];
   predicate?: string;
   filter_value?: number;
+};
+
+type FindAreaData = {
+  kind: "find-area";
+  grid_id: string;
+  latitudes: number[];
+  longitudes: number[];
+  grid_y_indices: number[];
+  grid_x_indices: number[];
+  values: number[];
+  predicate: string;
+  filter_value: number;
 };
 
 type DownloadData = {
@@ -130,9 +141,14 @@ export type ResultGroup = {
   coarseness_factor: number;
   units: string | null;
   warnings: string[];
-  coverage: { hit_count: number; miss_count: number };
+  coverage: {
+    hit_count: number;
+    miss_count: number;
+    spatial_percent: number[] | number[][] | number[][][];
+    estimated: number[] | number[][] | number[][][] | null;
+  };
   download_url: string;
-  data: TimeData | AreaData | DownloadData;
+  data: TimeData | AreaData | FindAreaData | DownloadData;
 };
 
 export type QueryResult = {
@@ -154,8 +170,16 @@ export type PlotSnapshot = {
 
 export type QueryJob = {
   job_id: string;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "expired";
+  status: "queued" | "awaiting_approval" | "running" | "completed" | "failed" | "cancelled" | "expired";
   status_url: string;
+  proposal?: {
+    id: string; message: string; missing: number; records: unknown[]; review: string[];
+    download_bytes: number; storage_bytes: number; unavailable_reason: string | null;
+    limits?: {
+      total_storage_bytes: number; current_data_bytes: number;
+      storage_limit_bytes: number; download_limit_bytes: number;
+    };
+  };
   result?: QueryResult;
   error?: { code: string; message: string };
   jobs_ahead?: number;

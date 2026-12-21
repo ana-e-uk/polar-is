@@ -79,3 +79,4 @@ def run(request, path, settings, *, client=None):
         if name != names[0]:
             data = data.rename_vars({names[0]: name})
         data.to_netcdf(path)
+    return raw.stat().st_size

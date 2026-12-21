@@ -10,8 +10,10 @@ import xarray as xr
 from storage.bucket_lookup import ensure_bucket_lookup
 from storage.catalog import stable_128_bit_id
 from storage.grid_topology import (
+    CARRA_DOMAINS,
     add_rectilinear_bounds,
     canonical_grid,
+    era5_template,
     ensure_grid_catalog,
 )
 from storage.hierarchy import (
@@ -44,20 +46,17 @@ def support_index(settings):
 
 def resolve_grid(native, record):
     """Validate the crop against its full template and resolve native index offsets."""
-    if record.get("grid_template"):
+    if record.get("dataset") == "era5_single_level":
+        template = era5_template()
+    elif record.get("grid_template"):
         with xr.open_dataset(record["grid_template"]) as opened:
             template = opened.load()
-    elif record.get("global_era5"):
-        template = add_rectilinear_bounds(
-            xr.Dataset(
-                coords={
-                    "latitude": ("y", np.arange(-90, 90.25, 0.25)),
-                    "longitude": ("x", np.arange(0, 360, 0.25)),
-                }
-            )
-        )
     else:
         template = native
+    if record.get("dataset") == "carra_height":
+        domain = record["additional_parameters"]["region"]
+        if (template.sizes["y"], template.sizes["x"]) != CARRA_DOMAINS[domain][:2]:
+            raise ValueError("CARRA requires a complete regional grid or grid_template")
     if template.latitude.ndim == 1 and "latitude_bounds" not in template:
         template = add_rectilinear_bounds(template)
     grid = canonical_grid(template, record.get("grid_type"))
@@ -129,7 +128,7 @@ def combination_parameters(record):
     """Keep physical selectors while allowing domains of one variable to overlap."""
     return {
         k: v
-        for k, v in record["additional_parameters"].items()
+        for k, v in record.get("additional_parameters", {}).items()
         if k not in ("region", "domain")
     }
 
@@ -166,6 +165,10 @@ def _save_month(stats, row, settings):
     path = settings.products_dir.parent / row["relative_path"]
     stats.timestamp.encoding.clear()
     write_netcdf(stats, path)
+    if "pending_time" in stats:
+        row["pending_ranges"] = time_ranges(stats.pending_time.values, row["temporal_resolution"])
+    else:
+        row.pop("pending_ranges", None)
     row["size_bytes"] = path.stat().st_size
     row["revision"] = stable_128_bit_id(row.get("day_revisions", row["observations"]))
     row["time_ranges"] = time_ranges(sorted(row["observations"]), row["temporal_resolution"])
@@ -210,7 +213,7 @@ def publish(stats, area, record, level, settings):
     return written
 
 
-def publish_calendar(record, rows, months, area, settings):
+def publish_calendar(record, rows, months, area, settings, fresh=None):
     """Build calendar candidates from complete time sequences on each source cell."""
     native = record["temporal_resolution"]
     base = native if native in ("1MS", "1YS") else "1D"
@@ -231,7 +234,13 @@ def publish_calendar(record, rows, months, area, settings):
                         continue
                     path = settings.products_dir.parent / row["relative_path"]
                     data = stack.enter_context(xr.open_dataset(path, chunks={}))
-                    arrays.append(_complete_days(row, data))
+                    days = _complete_days(row, data)
+                    if fresh and row["month"] in fresh:
+                        # Use a complete new day when promoting a spatial estimate.
+                        # Existing complete products are protected by the cell merge.
+                        recent = fresh[row["month"]].reindex(timestamp=days.timestamp)
+                        days = xr.where(recent.polaris_covered_count == 1, recent, days)
+                    arrays.append(days)
                 if not arrays:
                     continue
                 stats = xr.concat(arrays, dim="timestamp", join="exact").sortby("timestamp")
@@ -438,13 +447,12 @@ def _source_tiles(record, native, settings):
         units=values.attrs.get("units"),
         phase_seconds=check_cadence(values.get_index("timestamp"), cadence),
     )
-    for key in ("grid_y_start", "grid_x_start", "grid_template", "global_era5", "grid_type"):
+    for key in ("grid_y_start", "grid_x_start", "grid_template", "grid_type"):
         if key in record:
             info[key] = record[key]
     area = grid_window(native, info, settings)
     info["levels"] = register_variable(info, settings)
-    for transient in ("grid_template", "global_era5"):
-        info.pop(transient, None)
+    info.pop("grid_template", None)
     crop = Window.of(info)
     for window, overlap in bucket_parts(info, area.shape, settings):
         tile = window.apply(info)
@@ -484,6 +492,7 @@ def _ingest_tile(info, area, months, rows, settings):
     written = []
     changed = set()
     rebuild = set()
+    fresh = {}
     indexed = {r["month"]: r for r in rows if r["series_id"] == series}
     for row in indexed.values():
         if any(
@@ -500,15 +509,31 @@ def _ingest_tile(info, area, months, rows, settings):
                 month=month,
                 observations=[],
                 day_revisions={},
+                shared_extrema=True,
                 relative_path=f"support/{series}/{month}.nc",
             )
             rows.append(row)
         chunk = _overlay(pieces, info["shape"])
-        written.extend(_publish_native_levels(chunk, info, levels, area, settings))
-        changed.update(_update_support(chunk, row, settings))
+        prior_days = set(row["day_revisions"])
+        native_writes = _publish_native_levels(chunk, info, levels, area, settings)
+        written.extend(native_writes)
+        updated = _update_support(chunk, row, settings)
+        changed.update(updated)
+        # Independent levels remain usable. Only cross-level predicate pruning
+        # needs evidence that the parent extrema still bound the finer values.
+        if native_writes or updated:
+            incoming = {t.strftime("%Y-%m-%d") for t in chunk.get_index("timestamp")}
+            if prior_days & incoming:
+                row["shared_extrema"] = False
+                required = DAILY_SAMPLES.get(info["temporal_resolution"], 1)
+                if required > 1 and updated and any(level.coarseness_factor > 1 for level in levels):
+                    stats = samples(chunk.value, chunk.present)
+                    daily = reduce_statistics(stats, frequency="1D")
+                    complete = chunk.present.resample(timestamp="1D").sum() == required
+                    fresh[month] = daily.assign(polaris_covered_count=complete.astype("uint8"))
     rebuild.update(day[:7] for day in changed)
     if rebuild:
-        written.extend(publish_calendar(info, rows, rebuild, area, settings))
+        written.extend(publish_calendar(info, rows, rebuild, area, settings, fresh))
     if changed:
         invalidate_combined(info, changed, rows, settings)
     return written

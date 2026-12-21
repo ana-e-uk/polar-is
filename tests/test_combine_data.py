@@ -34,7 +34,7 @@ def _rectilinear_dataset(timestamps, value, *, missing=()):
     return add_rectilinear_bounds(data)
 
 
-def test_equal_weight_combination_uses_every_available_value():
+def test_equal_weight_combination_requires_two_values():
     first = xr.DataArray(
         [[[2.0]], [[4.0]]],
         dims=("timestamp", "y", "x"),
@@ -48,7 +48,7 @@ def test_equal_weight_combination_uses_every_available_value():
 
     combined, source_count = combine_daily_arrays([first, second], [1.0, 1.0])
 
-    np.testing.assert_allclose(combined.values[:, 0, 0], [4.0, 4.0])
+    np.testing.assert_allclose(combined.values[:, 0, 0], [4.0, np.nan])
     np.testing.assert_array_equal(source_count.values[:, 0, 0], [2, 1])
 
 

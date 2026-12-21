@@ -65,6 +65,24 @@ export async function runQuery(
   for (;;) {
     const job = await responseJson<QueryJob>(await fetch(created.status_url));
     report(job);
+    if (job.status === "awaiting_approval" && job.proposal) {
+      const p = job.proposal;
+      const details = [
+        p.message, p.missing + " missing positions or intervals",
+        "Estimated transfer " + p.download_bytes.toLocaleString() + " bytes",
+        "Estimated storage " + p.storage_bytes.toLocaleString() + " bytes",
+        ...p.review,
+      ].join("\n");
+      const accept = !p.unavailable_reason && p.records.length > 0 && window.confirm(details);
+      const estimate = !accept && window.confirm(
+        (p.unavailable_reason ?? "Download declined.") + "\nUse labelled coarse estimates where available? Cancel for available results only."
+      );
+      await responseJson<QueryJob>(await fetch(created.status_url + "/decision", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposal_id: p.id, decision: accept ? "download" : estimate ? "estimate" : "decline" }),
+      }));
+      continue;
+    }
     if (job.status === "completed" && job.result) return job.result;
     if (job.status === "failed" || job.status === "cancelled" || job.status === "expired") {
       throw new Error(job.error?.message ?? `Query job ${job.status}`);

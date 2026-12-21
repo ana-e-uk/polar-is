@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -39,6 +40,54 @@ def _axis_bounds(values: xr.DataArray) -> xr.DataArray:
         dims=(values.dims[0], "bounds"),
         coords={"bounds": [0, 1]},
     )
+
+
+def domain_key(record):
+    """Share geometry across variables and physical selectors within a dataset domain."""
+    params = record.get("additional_parameters") or {}
+    return (record.get("repository"), record.get("dataset"),
+            params.get("region", params.get("domain")))
+
+
+# Counts (y, x), first point (latitude, longitude) and Lambert origin in degrees.
+# Copernicus CARRA height-level domains, using the GRIB grid definition.
+CARRA_DOMAINS = {
+    "west": (1269, 1069, 55.810, 302.903, 72, 324),
+    "east": (989, 789, 70.135, 340.592, 80, 326),
+}
+
+
+@lru_cache(maxsize=2)
+def carra_projection(domain):
+    """Recover the provider projection and axes from its GRIB definition."""
+    ny, nx, lat, lon, parallel, central = CARRA_DOMAINS[domain]
+    crs = CRS.from_proj4(f"+proj=lcc +lat_1={parallel} +lat_0={parallel} "
+                         f"+lon_0={central} +R=6371229 +units=m")
+    projection = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    x, y = projection.transform(lon, lat)
+    return projection, x + np.arange(nx) * 2500, y + np.arange(ny) * 2500
+
+
+@lru_cache(maxsize=2)
+def carra_coordinates(domain):
+    """Locate requested centers before the first full regional file has arrived."""
+    projection, xs, ys = carra_projection(domain)
+    centers = np.meshgrid(xs, ys)
+    longitude, latitude = projection.transform(*centers, direction="INVERSE")
+    return xr.Dataset(coords={"latitude": (("y", "x"), latitude),
+                              "longitude": (("y", "x"), longitude)})
+
+
+def era5_axes():
+    """Use the same original indices for every local and remote ERA5 crop."""
+    return np.arange(-90, 90.25, .25), np.arange(0, 360, .25)
+
+
+def era5_template():
+    lat, lon = era5_axes()
+    return add_rectilinear_bounds(xr.Dataset(coords={
+        "latitude": ("y", lat), "longitude": ("x", lon),
+    }))
 
 
 def add_rectilinear_bounds(data: xr.Dataset) -> xr.Dataset:

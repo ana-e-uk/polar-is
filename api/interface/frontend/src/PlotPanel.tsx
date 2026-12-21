@@ -18,7 +18,6 @@ type Props = {
 type ValueRange = { minimum: number; maximum: number };
 type SpatialCell = {
   value: number;
-  matches: boolean;
   latitudes: number[];
   longitudes: number[];
   latitude: number;
@@ -150,7 +149,7 @@ function rectilinearHeatmapTrace(
   range: ValueRange,
 ): Data {
   const data = group.data;
-  if (data.kind !== "heatmap" && data.kind !== "find-area") {
+  if (data.kind !== "heatmap") {
     throw new Error("A rectilinear heatmap trace requires spatial data");
   }
   return {
@@ -179,6 +178,20 @@ type AreaPlot = { traces: Data[]; cells: SpatialCell[]; projectedGrid?: Projecte
 function areaPlot(group: ResultGroup, catalog: Catalog, range: ValueRange): AreaPlot {
   const data = group.data;
   if (data.kind !== "heatmap" && data.kind !== "find-area") return { traces: [], cells: [] };
+  if (data.kind === "find-area") {
+    const cells = data.values.map((value, i) => ({
+      value, latitude: data.latitudes[i], longitude: data.longitudes[i],
+      latitudes: [data.latitudes[i]], longitudes: [data.longitudes[i]],
+      projectionX: null, projectionY: null,
+      gridX: data.grid_x_indices[i], gridY: data.grid_y_indices[i],
+    }));
+    return { cells, traces: [{
+      type: "scatter", mode: "markers", x: data.longitudes, y: data.latitudes,
+      marker: { color: data.values, colorscale: "Viridis", showscale: true, symbol: "square",
+                cmin: range.minimum, cmax: range.maximum, size: 9 },
+      customdata: data.values, hovertemplate: "%{y}°, %{x}°<br>%{customdata}<extra></extra>",
+    } as Data] };
+  }
   const projected = isProjectedGroup(group);
   const cells: SpatialCell[] = data.values.flatMap((row, y) => row.flatMap((value, x) => {
     const latitude = data.latitudes[y]?.[x];
@@ -186,7 +199,6 @@ function areaPlot(group: ResultGroup, catalog: Catalog, range: ValueRange): Area
     if (value === null || latitude == null || longitude == null) return [];
     return [{
       value,
-      matches: data.matches?.[y]?.[x] ?? false,
       latitudes: [latitude],
       longitudes: [longitude],
       latitude,
@@ -204,34 +216,6 @@ function areaPlot(group: ResultGroup, catalog: Catalog, range: ValueRange): Area
     ? [projectedGrid.trace]
     : [rectilinearHeatmapTrace(group, catalog, range)];
 
-  const matches = cells.filter((cell) => cell.matches);
-  if (data.kind === "find-area" && matches.length) {
-    const vertical: Array<number | null> = [];
-    const horizontal: Array<number | null> = [];
-    if (projectedGrid) {
-      matches.forEach((cell) => {
-        if (cell.projectionX === null || cell.projectionY === null) return;
-        const left = cell.projectionX - projectedGrid.dx / 2;
-        const right = cell.projectionX + projectedGrid.dx / 2;
-        const bottom = cell.projectionY - projectedGrid.dy / 2;
-        const top = cell.projectionY + projectedGrid.dy / 2;
-        horizontal.push(left, right, right, left, left, null);
-        vertical.push(bottom, bottom, top, top, bottom, null);
-      });
-    } else {
-      matches.forEach((cell) => {
-        vertical.push(cell.latitude);
-        horizontal.push(cell.longitude);
-      });
-    }
-    traces.push(coordinateTrace(false, horizontal, vertical, {
-      mode: projectedGrid ? "lines" : "markers",
-      name: "Matches filter",
-      hoverinfo: "skip",
-      line: { color: "#dc2626", width: 2.5 },
-      marker: { color: "rgba(0,0,0,0)", line: { color: "#dc2626", width: 2 }, symbol: "square", size: 10 },
-    } as Omit<Data, "type">));
-  }
   return { traces, cells, projectedGrid };
 }
 
@@ -485,14 +469,17 @@ function SpatialPlot({ group, catalog, range, snapshot, pinned, onPin, onUnpin }
     const latitudes = plot.cells.map((cell) => cell.latitude);
     const longitudeRange = paddedRange(longitudes);
     const latitudeRange = paddedRange(latitudes);
-    const hasMatches = data.kind === "find-area" && data.matches?.flat().some(Boolean);
+    if (data.kind === "find-area" && !data.values.length) {
+      element.textContent = "No matching cells.";
+      return;
+    }
     const layout: Partial<Layout> = {
       autosize: true,
-      margin: { l: 58, r: 54, t: 8, b: hasMatches ? 76 : 54 },
+      margin: { l: 58, r: 54, t: 8, b: 54 },
       paper_bgcolor: "#ffffff",
       plot_bgcolor: "#f7fafc",
       font: { family: "Inter, ui-sans-serif, system-ui", color: "#17324d", size: 12 },
-      showlegend: Boolean(hasMatches),
+      showlegend: false,
       legend: { orientation: "h", x: 0, y: -0.18, yanchor: "top" },
       xaxis: projected && plot.projectedGrid ? {
         title: { text: "Longitude" },
@@ -576,23 +563,18 @@ function TimePlot({ result, catalog, snapshot, pinned, onPin, onUnpin }: { resul
     let plotly: typeof import("plotly.js-dist-min").default | null = null;
     const element = plotRef.current;
     const groups = result.groups;
+    if (groups.every(({ data }) => data.kind === "find-time" && !data.values.length)) {
+      element.textContent = "No matching times.";
+      return;
+    }
     const multipleGroups = groups.length > 1;
-    const traces: Data[] = groups.flatMap((group, groupIndex) => {
+    const traces: Data[] = groups.flatMap((group) => {
       const data = group.data;
       if (data.kind !== "timeseries" && data.kind !== "find-time") return [];
       const timeTraces: Data[] = [{
-        type: "scatter", mode: "lines+markers", x: data.timestamps, y: data.values,
+        type: "scatter", mode: data.kind === "find-time" ? "markers" : "lines+markers", x: data.timestamps, y: data.values,
         name: sourceName(group, catalog), line: { width: 2 }, marker: { size: 5 },
       } as Data];
-      if (data.kind === "find-time" && data.matches) {
-        timeTraces.push({
-          type: "scatter", mode: "markers",
-          x: data.timestamps.filter((_, index) => data.matches?.[index]),
-          y: data.values.filter((_, index) => data.matches?.[index]),
-          name: "Matches filter", showlegend: groupIndex === 0,
-          marker: { color: "#dc2626", size: 10, line: { color: "white", width: 1 } },
-        } as Data);
-      }
       return timeTraces;
     });
     const units = Array.from(new Set(groups.map((group) => group.units).filter(Boolean)));

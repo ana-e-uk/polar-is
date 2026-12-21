@@ -1,10 +1,26 @@
 """Stage a store update under the ingestion lock, sharing unchanged files."""
 
+import fcntl
 import os
 import tempfile
 from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
+
+from storage.limits import storage_budget
+
+
+@contextmanager
+def store_snapshot(settings, *, writing=False):
+    """Keep readers on a single catalog and product snapshot during publication."""
+    root = settings.products_dir.parent
+    root.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 @contextmanager
@@ -56,6 +72,12 @@ def staged_store(settings):
                 os.link(source, stage / key)
         yield staged
 
+        budget = storage_budget(staged)
+        if budget.current_data_bytes > budget.storage_limit_bytes:
+            raise ValueError(
+                f"Storage limit exceeded before publication. Staged data require "
+                f"{budget.current_data_bytes:,} bytes, limit {budget.storage_limit_bytes:,} bytes."
+            )
         current = {item.relative_to(stage) for item in stage.rglob("*") if item.is_file()}
         updated = [
             key
@@ -63,23 +85,24 @@ def staged_store(settings):
             if key not in original or not (root / key).samefile(stage / key)
         ]
         index = settings.product_index.relative_to(root)
-        applied = []
-        try:
-            for key in sorted(updated, key=lambda k: k == index) + sorted(original - current):
-                path = root / key
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if key in original:
-                    (previous / key).parent.mkdir(parents=True, exist_ok=True)
-                    os.link(path, previous / key)
-                if key in current:
-                    (stage / key).replace(path)
-                else:
-                    path.unlink()
-                applied.append(key)
-        except BaseException:
-            for key in reversed(applied):
-                if key in original:
-                    (previous / key).replace(root / key)
-                else:
-                    (root / key).unlink(missing_ok=True)
-            raise
+        with store_snapshot(settings, writing=True):
+            applied = []
+            try:
+                for key in sorted(updated, key=lambda k: k == index) + sorted(original - current):
+                    path = root / key
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if key in original:
+                        (previous / key).parent.mkdir(parents=True, exist_ok=True)
+                        os.link(path, previous / key)
+                    if key in current:
+                        (stage / key).replace(path)
+                    else:
+                        path.unlink()
+                    applied.append(key)
+            except BaseException:
+                for key in reversed(applied):
+                    if key in original:
+                        (previous / key).replace(root / key)
+                    else:
+                        (root / key).unlink(missing_ok=True)
+                raise

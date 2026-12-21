@@ -21,9 +21,12 @@ import xarray as xr
 
 from polaris.config import get_settings
 from storage.catalog import stable_128_bit_id
+from storage.bucket_lookup import ensure_bucket_lookup
 from storage.grid_topology import (
     _axis_edges,
     grid_cell_area,
+    ensure_grid_catalog,
+    era5_template,
 )
 from storage.hierarchy import product_policy, samples
 from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
@@ -37,10 +40,10 @@ from storage.ingest_data.incremental import (
 )
 from storage.ingest_data.product_partitions import (
     _read_jsonl,
-    dataset_variant_identity,
     register_variable,
 )
 from storage.ingest_data.publication import staged_store
+from storage.ingest_data.windows import Window
 
 
 def combine_daily_arrays(
@@ -66,7 +69,7 @@ def combine_daily_arrays(
         numerator = numerator + values.fillna(0) * weight
         denominator = denominator + valid.astype(np.float64) * weight
         source_count = source_count + valid.astype(np.int16)
-    combined = (numerator / denominator).where(denominator > 0)
+    combined = (numerator / denominator).where(source_count >= 2)
     combined.attrs = arrays[0].attrs.copy()
     source_count.name = "source_count"
     source_count.attrs = {
@@ -270,78 +273,91 @@ def _weight_for(record: dict[str, Any], configuration: dict[str, Any]) -> float:
     return float(configuration.get("weights", {}).get(key, configuration["default_weight"]))
 
 
-def _daily_field(row, day, settings, required):
+def _daily_field(row, day, settings, required, overlap):
     """Apply independent per-cell thresholds to scientific values and acquired labels."""
     with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as data:
-        stats = data.sel(timestamp=pd.Timestamp(day)).load()
+        y, x = overlap.slices(Window.of(row))
+        fields = data[["polaris_sum", "polaris_count", "acquired"]]
+        stats = fields.sel(timestamp=pd.Timestamp(day)).isel(y=y, x=x).load()
     field = stats.polaris_sum.where(stats.polaris_count >= required)
     if row["aggregation"] == "average":
         field = field / stats.polaris_count.where(stats.polaris_count > 0)
     return field.values, (stats.acquired >= required).values
 
 
-def _combine_day(inputs, day, settings, target, grids, regrid):
-    """Combine overlapping daily fields once per variant on the configured target grid."""
+def dataset_key(row):
+    """Count each dataset once even where its regional domains overlap."""
+    return row["repository"], row["dataset"]
+
+
+def daily_contributors(inputs, day, settings, target, grids, regrid, window=None):
+    """Return one field and acquisition mask per distinct dataset on the target grid."""
     config = settings.combined_dataset
     minimum = float(config["minimum_daily_coverage"])
     if not 0 < minimum <= 1:
         raise ValueError("minimum_daily_coverage must be in (0, 1]")
-    # Check distinct acquired labels before reading values or regridding.
-    # Scientific NaNs are evaluated separately, at each cell.
-    eligible = {}
-    for variant, tiles in inputs.items():
-        required = math.ceil(DAILY_SAMPLES[tiles[0]["temporal_resolution"]] * minimum)
-        covered = [
-            tile for tile in tiles
-            if sum(stamp.startswith(day) for stamp in tile["observations"]) >= required
-        ]
-        if covered:
-            eligible[variant] = (covered, required)
-    if len(eligible) < 2:
-        return None
-    fields, weights, footprints = [], [], []
-    for variant in sorted(eligible):
-        tiles, required = eligible[variant]
-        row = tiles[0]
-        grid_id = row["grid_id"]
-        source = grids[grid_id]
-        values = np.full((source.sizes["y"], source.sizes["x"]), np.nan)
-        footprint = np.zeros_like(values)
+    contributors = {}
+    for key, tiles in sorted(inputs.items()):
+        domains = defaultdict(list)
         for tile in tiles:
-            y, x = tile["grid_y_start"], tile["grid_x_start"]
-            ny, nx = tile["shape"]
-            region = np.s_[y : y + ny, x : x + nx]
-            values[region], footprint[region] = _daily_field(tile, day, settings, required)
-        field = xr.DataArray(values, dims=("y", "x"))
-        covered = xr.DataArray(footprint, dims=("y", "x"))
-        if source is not target:
-            method = (
-                config["regridding_method"]
-                if row["aggregation"] == "average"
-                else config["accumulated_regridding_method"]
-            )
-            # Remap the footprint independently of scientific NaNs, with the
-            # same operator, in one call. Scientific NaNs may still be covered.
-            pair = xr.concat([field, covered], dim="component")
-            pair = regrid(pair, source, target, Path(config["cache_dir"]), method)
-            field = pair.isel(component=0, drop=True)
-            covered = pair.isel(component=1, drop=True)
-        footprints.append(covered.reset_coords(drop=True) > 0)
-        fields.append(field.reset_coords(drop=True))
-        weights.append(_weight_for(row, config))
-    footprint_count = xr.concat(footprints, dim="source").sum("source")
-    if not (footprint_count >= 2).any().item():
+            required = math.ceil(DAILY_SAMPLES[tile["temporal_resolution"]] * minimum)
+            if sum(stamp.startswith(day) for stamp in tile["observations"]) >= required:
+                domains[tile["grid_id"]].append((tile, required))
+        for gid, pieces in sorted(domains.items()):
+            source = grids[gid]
+            extent = Window(0, 0, source.sizes["y"], source.sizes["x"])
+            if source is target and window is not None:
+                extent = window
+            values = np.full((extent.bottom - extent.y, extent.right - extent.x), np.nan)
+            acquired = np.zeros_like(values)
+            for tile, required in pieces:
+                overlap = extent.intersection(Window.of(tile))
+                if overlap:
+                    region = overlap.slices(extent)
+                    values[region], acquired[region] = _daily_field(
+                        tile, day, settings, required, overlap
+                    )
+            field = xr.DataArray(values, dims=("y", "x"))
+            covered = xr.DataArray(acquired, dims=("y", "x"))
+            if source is not target:
+                method = ("regridding_method" if tile["aggregation"] == "average"
+                          else "accumulated_regridding_method")
+                pair = regrid(xr.concat([field, covered], dim="component"), source, target,
+                              Path(config["cache_dir"]), config[method])
+                if window is not None:
+                    pair = pair.isel(y=slice(window.y, window.bottom), x=slice(window.x, window.right))
+                field = pair.isel(component=0, drop=True).reset_coords(drop=True)
+                covered = pair.isel(component=1, drop=True).reset_coords(drop=True)
+            covered = covered > 0
+            field = field.where(covered)
+            if key in contributors:
+                previous, mask, _ = contributors[key]
+                field = previous.fillna(field)
+                covered = covered | mask
+            contributors[key] = field, covered, _weight_for(tile, config)
+    return contributors
+
+
+def combine_contributors(contributors, day):
+    """Publish only the overlap and keep acquired missing values distinct from absent data."""
+    if len(contributors) < 2:
+        return None
+    fields, masks, weights = zip(*contributors.values())
+    overlap = xr.concat(masks, dim="source").sum("source") >= 2
+    if not overlap.any().item():
         return None
     values, count = combine_daily_arrays(fields, weights)
-    return (
-        samples(values, footprint_count > 0)
-        .assign(source_count=count)
-        .expand_dims(timestamp=[pd.Timestamp(day)])
-    )
+    return (samples(values, overlap).assign(source_count=count.where(overlap, 0))
+            .expand_dims(timestamp=[pd.Timestamp(day)]))
 
 
-def _combination_groups(rows):
-    """Group compatible source tiles by variable, selectors, day and dataset variant."""
+def _combine_day(inputs, day, settings, target, grids, regrid):
+    """Combine compatible daily fields at their common positions."""
+    return combine_contributors(daily_contributors(inputs, day, settings, target, grids, regrid), day)
+
+
+def combination_groups(rows):
+    """Group compatible source tiles by variable, selectors, day and distinct dataset."""
     groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for row in rows:
         if row.get("combined") or row["temporal_resolution"] not in DAILY_SAMPLES:
@@ -350,7 +366,7 @@ def _combination_groups(rows):
         # must agree before fields can contribute to the same output.
         params = combination_parameters(row)
         key = (row["variable"], json.dumps(params, sort_keys=True), row["month"])
-        variant = dataset_variant_identity(row)[0]
+        variant = dataset_key(row)
         for day in sorted({stamp[:10] for stamp in row["observations"]}):
             groups[key][day][variant].append(row)
     return groups
@@ -374,27 +390,33 @@ def _combine(settings, regrid):
     if not config.get("enabled"):
         return []
     rows = _read_jsonl(support_index(settings))
-    targets = {
-        r["grid_id"]: r
-        for r in rows
-        if r["repository"] == config["target_repository"]
-        and r["dataset"] == config["target_dataset"]
-    }
-    if not targets:
-        # The first ingested dataset need not be the target. A later batch
-        # supplying that grid will also consider the previously stored days.
+    groups = combination_groups(rows)
+    if not any(len(v) >= 2 for days in groups.values() for v in days.values()):
         return []
+    target_key = config["target_repository"], config["target_dataset"]
+    targets = {r["grid_id"]: r["spatial_resolution"] for r in rows if dataset_key(r) == target_key}
+    if not targets and target_key[1] == "era5_single_level":
+        # Geometry is independent of whether any target observations have arrived.
+        asset = ensure_grid_catalog(era5_template(), settings=settings)
+        with xr.open_dataset(settings.grids_dir / f"{asset.grid_id}.nc") as grid:
+            ensure_bucket_lookup(asset, grid, settings=settings)
+        targets[asset.grid_id] = .25
+    if not targets:
+        # Other configured targets may already have an identical grid in the store.
+        sources = {r["grid_id"]: r["spatial_resolution"] for r in rows if not r.get("combined")}
+        if len(sources) != 1:
+            return []
+        targets = sources
     if len(targets) != 1:
         raise ValueError("Combination needs one ingested canonical target grid")
-    target_id, target_row = next(iter(targets.items()))
-    groups = _combination_groups(rows)
+    target_id, resolution = next(iter(targets.items()))
     policy = stable_128_bit_id({k: v for k, v in config.items() if k != "cache_dir"})
     written = []
     changed = {}
     with ExitStack() as stack:
         grids = {
             gid: stack.enter_context(xr.open_dataset(settings.grids_dir / f"{gid}.nc"))
-            for gid in {r["grid_id"] for r in rows}
+            for gid in {target_id, *(r["grid_id"] for r in rows)}
         }
         target = grids[target_id]
         if target.latitude.ndim != 1 or target.longitude.ndim != 1:
@@ -421,7 +443,7 @@ def _combine(settings, regrid):
                 variable=variable,
                 display_name=config["display_name"],
                 temporal_resolution="1D",
-                spatial_resolution=target_row["spatial_resolution"],
+                spatial_resolution=resolution,
                 levels=config["levels"],
                 aggregation=sources[0]["aggregation"],
                 units=sources[0]["units"],

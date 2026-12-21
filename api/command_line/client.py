@@ -82,12 +82,17 @@ class PolarIsClient:
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         return self._json_request("DELETE", f"/api/v1/jobs/{job_id}")
 
+    def decide(self, job_id, proposal_id, decision):
+        return self._json_request("POST", f"/api/v1/jobs/{job_id}/decision",
+                                  {"proposal_id": proposal_id, "decision": decision})
+
     def wait_for_job(
         self,
         job_id: str,
         *,
         poll_interval: float = 0.5,
         timeout: float = 600,
+        on_approval: Callable[[dict], str] | None = None,
         on_status: Callable[[str, int | None], None] | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
@@ -100,6 +105,12 @@ class PolarIsClient:
             if on_status is not None and update != previous:
                 on_status(status, jobs_ahead)
             previous = update
+            if status == "awaiting_approval":
+                if on_approval is None:
+                    return job
+                proposal = job["proposal"]
+                self.decide(job_id, proposal["id"], on_approval(proposal))
+                continue
             if status == "completed":
                 return job
             if status in {"failed", "cancelled", "expired"}:

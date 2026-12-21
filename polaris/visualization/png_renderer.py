@@ -66,18 +66,15 @@ def render_png(model: PlotModel, output_path: Path) -> Path:
         values = np.asarray([
             np.nan if value is None else value for value in data["values"]
         ], dtype=float)
-        axes.plot(timestamps, values, marker=".", linewidth=1.8, label=model.variable)
-        if model.function == "find-time" and "matches" in data:
-            matches = np.asarray(data["matches"], dtype=bool)
-            axes.scatter(
-                timestamps[matches], values[matches], color="crimson", zorder=3,
-                label="Matches filter",
-            )
+        if model.function == "find-time":
+            axes.scatter(timestamps, values, color="crimson", label=model.variable)
             if data.get("filter_value") is not None:
                 axes.axhline(
                     data["filter_value"], color="crimson", linestyle="--",
                     alpha=0.7, label=f"Filter value = {data['filter_value']}",
                 )
+        else:
+            axes.plot(timestamps, values, marker=".", linewidth=1.8, label=model.variable)
         axes.set(xlabel="Time", ylabel=label, title=f"{model.function}: {model.source_label}")
         axes.grid(alpha=0.25)
         axes.legend()
@@ -96,19 +93,14 @@ def render_png(model: PlotModel, output_path: Path) -> Path:
         )
         colorbar = figure.colorbar(collection, ax=axes)
         colorbar.set_label(label)
-        if model.function == "find-area" and "matches" in data:
-            matches = np.asarray(data["matches"], dtype=bool)
-            axes.scatter(
-                longitudes[matches], latitudes[matches], facecolors="none",
-                edgecolors="crimson", marker="s", linewidths=1.2,
-                transform=ccrs.PlateCarree(),
-            )
         axes.set(
             xlabel="Longitude", ylabel="Latitude",
             title=f"{model.function}: {model.source_label}",
         )
         axes.gridlines(draw_labels=True, alpha=0.2)
 
+    if not values.size:
+        axes.text(0.5, 0.5, "No matching values", ha="center", transform=axes.transAxes)
     temporary = output_path.with_name(output_path.name + ".partial")
     try:
         figure.savefig(temporary, format="png", dpi=150)

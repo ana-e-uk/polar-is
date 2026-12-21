@@ -23,10 +23,19 @@ export default function QueryControls({ catalog, form, onChange, onSubmit, onSho
   ).sort();
   const scopedDatasets = selectedDataset ? [selectedDataset] : datasets;
 
+  function initialParameters(dataset: Dataset | undefined, variable: string) {
+    const variants = dataset?.variants_by_variable?.[variable];
+    if (variants?.length) return variants[0];
+    const parameters: QueryForm["additional_parameters"] = {};
+    Object.entries(dataset?.additional_parameters ?? {}).forEach(([name, options]) => {
+      if (options.length) parameters[name] = options[0];
+    });
+    return parameters;
+  }
+
   function productsFor(nextDatasets: Dataset[], variable: string): AvailableProduct[] {
-    const stored = nextDatasets.flatMap((dataset) => dataset.available_products ?? [])
-      .filter((product) => product.variable === variable);
-    const products = stored.length ? stored : catalog.time_units.flatMap((time_unit) =>
+    const cadence = nextDatasets.length === 1 ? nextDatasets[0].temporal_sampling[0] : undefined;
+    const products = catalog.time_units.filter(unit => unit !== "Hour" || !cadence || cadence === "1H").flatMap((time_unit) =>
       catalog.coarseness_factors.map((coarseness_factor) => ({ variable, time_unit, coarseness_factor })),
     );
     return Array.from(new Map(products.map((product) => [
@@ -71,7 +80,8 @@ export default function QueryControls({ catalog, form, onChange, onSubmit, onSho
     const scopedVariables = Array.from(new Set(scoped.flatMap((item) => item.variables))).sort();
     const variable = scopedVariables[0] ?? "";
     onChange(withValidProduct(
-      { ...form, repository, dataset, variable, additional_parameters: {} },
+      { ...form, repository, dataset, variable,
+        additional_parameters: initialParameters(nextDatasets.find(item => item.name === dataset), variable) },
       scoped,
       variable,
     ));
@@ -79,16 +89,12 @@ export default function QueryControls({ catalog, form, onChange, onSubmit, onSho
 
   function changeDataset(datasetName: string) {
     const dataset = datasets.find((item) => item.name === datasetName);
-    const nextParameters: Record<string, string | number> = {};
-    Object.entries(dataset?.additional_parameters ?? {}).forEach(([name, options]) => {
-      if (options.length) nextParameters[name] = options[0];
-    });
     const variable = dataset?.variables[0] ?? variables[0] ?? "";
     onChange(withValidProduct({
       ...form,
       dataset: datasetName,
       variable,
-      additional_parameters: nextParameters,
+      additional_parameters: initialParameters(dataset, variable),
     }, dataset ? [dataset] : datasets, variable));
   }
 
@@ -102,15 +108,20 @@ export default function QueryControls({ catalog, form, onChange, onSubmit, onSho
         <p className="eyebrow">Data object</p>
         <button className="icon-button sidebar-collapse-button" type="button" onClick={onCollapse} title="Collapse sidebar" aria-label="Collapse sidebar">›</button>
       </div>
-      <button className="query-button sidebar-run-button" type="button" onClick={onSubmit} disabled={loading || !form.variable}>
+      <button className="query-button sidebar-run-button" type="button" onClick={onSubmit} disabled={loading || !form.variable || !form.dataset}>
         {loading ? "Running query…" : "Run query"}
       </button>
       <div className="controls-body">
         <div className="sidebar-control-grid">
           <div className="control-button-field"><span>Catalog</span><button className="availability-button" type="button" onClick={onShowAvailability}>Available data</button></div>
           <label>Repository<select value={form.repository} onChange={(e) => changeRepository(e.target.value)}><option value="">Any</option>{repositories.map((item) => <option key={item.name} value={item.name}>{repositoryTitle(item)}</option>)}</select></label>
-          <label>Dataset<select value={form.dataset} onChange={(e) => changeDataset(e.target.value)}><option value="">Any</option>{datasets.map((item) => <option key={item.name} value={item.name}>{item.display_name ?? fallbackTitle(item.name)}</option>)}</select></label>
-          <label>Variable<select required value={form.variable} onChange={(e) => onChange(withValidProduct({ ...form, variable: e.target.value }, scopedDatasets, e.target.value))}><option value="">Select variable</option>{variables.map((item) => <option key={item} value={item}>{variableTitle(catalog, item)}</option>)}</select></label>
+          <label>Dataset<select value={form.dataset} onChange={(e) => changeDataset(e.target.value)}><option value="">Choose a dataset</option>{datasets.map((item) => <option key={item.name} value={item.name}>{item.display_name ?? fallbackTitle(item.name)}</option>)}</select></label>
+          <label>Variable<select required value={form.variable} onChange={(e) => {
+            const variable = e.target.value;
+            const parameters = selectedDataset?.variants_by_variable
+              ? initialParameters(selectedDataset, variable) : form.additional_parameters;
+            onChange(withValidProduct({ ...form, variable, additional_parameters: parameters }, scopedDatasets, variable));
+          }}><option value="">Select variable</option>{variables.map((item) => <option key={item} value={item}>{variableTitle(catalog, item)}</option>)}</select></label>
           {selectedDataset && <AdditionalParameters dataset={selectedDataset} form={form} onChange={onChange} />}
           <label>Start<input type="date" required value={form.time_start} onChange={(e) => onChange({ ...form, time_start: e.target.value })} /></label>
           <label>End<input type="date" required value={form.time_end} onChange={(e) => onChange({ ...form, time_end: e.target.value })} /></label>
@@ -168,13 +179,22 @@ function functionTooltip(value: string): string {
   return {
     timeseries: "Aggregate over the region and show one value per time point.",
     heatmap: "Aggregate over time and show one value per spatial cell.",
-    "find-time": "Show the complete timeseries and highlight matching times.",
-    "find-area": "Show the complete heatmap and outline matching cells.",
+    "find-time": "Return only timestamps and values that pass the filter.",
+    "find-area": "Return only locations and values that pass the filter.",
     "get-data": "Return the selected data without a derived visualization.",
   }[value] ?? fallbackTitle(value);
 }
 
 function AdditionalParameters({ dataset, form, onChange }: { dataset: Dataset; form: QueryForm; onChange: (form: QueryForm) => void }) {
+  const variants = dataset.variants_by_variable?.[form.variable];
+  if (variants?.some(parameters => Object.keys(parameters).length)) {
+    return <label>Variant<select value={JSON.stringify(form.additional_parameters)}
+      onChange={e => onChange({ ...form, additional_parameters: JSON.parse(e.target.value) })}>
+      {variants.map(parameters => <option key={JSON.stringify(parameters)} value={JSON.stringify(parameters)}>
+        {Object.entries(parameters).map(([key, value]) => fallbackTitle(key) + " " + value).join(", ") || "Default"}
+      </option>)}
+    </select></label>;
+  }
   return <>{Object.entries(dataset.additional_parameters).map(([name, options]) => (
     <label key={name}>{fallbackTitle(name)}<select value={String(form.additional_parameters[name] ?? "")} onChange={(e) => onChange({ ...form, additional_parameters: { ...form.additional_parameters, [name]: e.target.value } })}>{options.map((item) => <option key={String(item)} value={String(item)}>{fallbackTitle(String(item))}</option>)}</select></label>
   ))}</>;

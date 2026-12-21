@@ -12,22 +12,15 @@ import re
 from typing import Any, Mapping
 
 from polaris.config import Settings, get_settings
-from storage.space_containers import (
-    container_definitions,
-)
+from storage.hierarchy import RESOLUTIONS
+from storage.space_containers import container_definitions
 
 
-TIME_UNITS = ("Hour", "Day", "Month", "Year", "Source")
+TIME_UNITS = (*RESOLUTIONS, "Source")
 _TIME_PATTERN = re.compile(
     r"^(?P<year>\d{4})-(?P<month>\d{2})"
     r"(?:-(?P<day>\d{2})(?:[T ](?P<hour>\d{2}))?)?$"
 )
-_TIME_UNIT_TO_RESOLUTION = {
-    "Hour": "1H",
-    "Day": "1D",
-    "Month": "1MS",
-    "Year": "1YS",
-}
 _PREDICATE_ALIASES = {
     "lt": "lt",
     "<": "lt",
@@ -106,6 +99,7 @@ class BlockGroupCoverage:
     hit_set: frozenset[CoverageCell]
     miss_set: frozenset[CoverageCell]
     warnings: tuple[str, ...]
+    layout: Any = None
 
 
 @dataclass(frozen=True)
@@ -289,6 +283,13 @@ def normalize_query(
     ):
         raise ValueError(f"Unsupported dataset: {dataset!r}")
 
+    if dataset is None:
+        raise ValueError("Specify a dataset for each query")
+    if repository is None:
+        choices = [repo for repo, datasets in settings.name_docs.items() if dataset in datasets]
+        if len(choices) != 1:
+            raise ValueError("Specify a repository to identify the dataset")
+        repository = choices[0]
     variable = query["variable"]
     if not isinstance(variable, str) or variable not in available_variables(
         repository, dataset, settings
@@ -331,29 +332,33 @@ def normalize_query(
     time_end = _normalize_time(query["time_end"], "end")
     if time_start > time_end:
         raise ValueError("time_start must not be after time_end")
+    if time_unit in RESOLUTIONS and (
+        _first_time_label(time_start, RESOLUTIONS[time_unit]) > time_end
+    ):
+        raise ValueError(f"Select a range containing at least one {time_unit} label")
 
     additional_parameters = query.get("additional_parameters", {})
     if additional_parameters is None:
         additional_parameters = {}
     if not isinstance(additional_parameters, Mapping):
         raise ValueError("additional_parameters must be a dictionary")
-    if additional_parameters and dataset is None:
-        raise ValueError(
-            "dataset is required when additional_parameters are specified"
-        )
-    allowed_parameters = (
-        available_additional_parameters(dataset, repository, settings)
-        if dataset is not None
-        else {}
-    )
-    for name, value in additional_parameters.items():
-        if name not in allowed_parameters:
-            raise ValueError(f"Unsupported additional parameter: {name!r}")
-        if value not in allowed_parameters[name]:
-            raise ValueError(
-                f"Unsupported value {value!r} for additional parameter {name!r}"
-            )
+    combined = settings.combined_dataset
+    if (repository, dataset) == (combined.get("repository"), combined.get("dataset")):
+        from storage.ingest_data.incremental import combination_parameters
 
+        variants = [combination_parameters(row) for row in _read_jsonl(settings.datasets_catalog)
+                    if variable in row["variables"]]
+        variants.extend(combination_parameters(source)
+                        for source in settings.access.get("combined_sources", []))
+        if variants and dict(additional_parameters) not in variants:
+            raise ValueError("Specify the physical parameters of one Combined variant")
+    else:
+        allowed = available_additional_parameters(dataset, repository, settings)
+        if set(additional_parameters) != set(allowed):
+            raise ValueError("Specify all dataset parameters")
+        for name, value in additional_parameters.items():
+            if value not in allowed[name]:
+                raise ValueError(f"Unsupported value {value!r} for additional parameter {name!r}")
     predicate = query.get("predicate")
     filter_value = query.get("filter_value")
     is_find_query = function in {"find-time", "find-area"}
@@ -399,22 +404,12 @@ def determine_requested_data_grid(query: Query) -> RequestedDataGrid:
     return RequestedDataGrid(query.coarseness_factor, query.time_unit)
 
 
-
 def _longitude_intervals(region: BoundingBox) -> tuple[tuple[float, float], ...]:
     if region.west < region.east:
         return ((region.west, region.east),)
     if region.west > region.east:
         return ((region.west, 360.0), (0.0, region.east))
     return ((0.0, 360.0),)
-
-
-def _record_overlaps_time(record: Mapping[str, Any], query: Query) -> bool:
-    try:
-        block_start = datetime.fromisoformat(record["time_start"])
-        block_end = datetime.fromisoformat(record["time_end"])
-    except (KeyError, TypeError, ValueError):
-        return False
-    return block_start <= query.time_end and block_end >= query.time_start
 
 
 def _first_time_label(start: datetime, resolution: str) -> datetime:
@@ -456,15 +451,6 @@ def _expected_timestamps(
         timestamps.append(timestamp)
         timestamp = _next_time_label(timestamp, resolution)
     return tuple(timestamps)
-
-
-def _coverage_group_name(group: MatchingBlockGroup) -> str:
-    parameters = json.dumps(
-        group.additional_parameters,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return f"{group.repository}/{group.dataset}/{group.variable}/{parameters}"
 
 
 @lru_cache(maxsize=64)
@@ -509,11 +495,13 @@ def _overlapping_base_buckets(
 def _intersect_window(
     partition: Mapping[str, Any],
     lookup: Mapping[str, Any],
+    factor: int = 1,
 ) -> dict[str, int | str] | None:
-    y_start = max(partition["grid_y_start"], lookup["grid_y_start"])
-    y_stop = min(partition["grid_y_stop"], lookup["grid_y_stop"])
-    x_start = max(partition["grid_x_start"], lookup["grid_x_start"])
-    x_stop = min(partition["grid_x_stop"], lookup["grid_x_stop"])
+    """Round bucket windows outward to include the inputs of selected hierarchy cells."""
+    y_start = max(partition["grid_y_start"], lookup["grid_y_start"] // factor * factor)
+    y_stop = min(partition["grid_y_stop"], (lookup["grid_y_stop"] + factor - 1) // factor * factor)
+    x_start = max(partition["grid_x_start"], lookup["grid_x_start"] // factor * factor)
+    x_stop = min(partition["grid_x_stop"], (lookup["grid_x_stop"] + factor - 1) // factor * factor)
     if y_stop <= y_start or x_stop <= x_start:
         return None
     return {
@@ -528,13 +516,12 @@ def _intersect_window(
 def _group_partitions(
     records: tuple[dict[str, Any], ...],
 ) -> tuple[MatchingBlockGroup, ...]:
-    grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for record in records:
         key = (
             record["dataset_variant_id"],
             record["variable"],
             record["grid_id"],
-            record["temporal_resolution"],
         )
         grouped.setdefault(key, []).append(record)
     results = []
@@ -564,154 +551,100 @@ def _group_partitions(
     return tuple(results)
 
 
-def _partition_coverage(
-    query: Query,
-    requested_data_grid: RequestedDataGrid,
-    overlapping_bucket_ids: tuple[str, ...],
-    groups: tuple[MatchingBlockGroup, ...],
-) -> CoverageResult:
-    if not groups:
-        warning = "No matching product partitions exist at the exact requested grid."
-        return CoverageResult((), frozenset(), (warning,))
-    results = []
-    warnings = []
-    for group in groups:
-        if requested_data_grid.time_unit == "Source":
-            resolutions = {
-                partition.get("source_temporal_resolution")
-                for partition in group.blocks
-            }
-            resolution = resolutions.pop() if len(resolutions) == 1 else None
-        else:
-            resolution = _TIME_UNIT_TO_RESOLUTION[requested_data_grid.time_unit]
-        if resolution is None:
-            warning = (
-                f"Cannot check source coverage for {_coverage_group_name(group)}."
-            )
-            results.append(
-                BlockGroupCoverage(group, frozenset(), frozenset(), (warning,))
-            )
-            warnings.append(warning)
-            continue
-        timestamps = _expected_timestamps(query, resolution)
-        expected = frozenset(
-            (bucket_id, timestamp)
-            for bucket_id in overlapping_bucket_ids
-            for timestamp in timestamps
-        )
-        hits = set()
-        for partition in group.blocks:
-            start = datetime.fromisoformat(partition["time_start"])
-            end = datetime.fromisoformat(partition["time_end"])
-            buckets = {
-                window["bucket_id"] for window in partition["query_windows"]
-            }
-            hits.update(
-                (bucket_id, timestamp)
-                for bucket_id in buckets
-                for timestamp in timestamps
-                if start <= timestamp <= end
-            )
-        hit_set = frozenset(hits) & expected
-        miss_set = expected - hit_set
-        group_warnings = ()
-        if miss_set:
-            warning = (
-                f"{_coverage_group_name(group)} is missing {len(miss_set)} "
-                f"of {len(expected)} bucket/time cells."
-            )
-            group_warnings = (warning,)
-            warnings.append(warning)
-        results.append(
-            BlockGroupCoverage(group, hit_set, miss_set, group_warnings)
-        )
-    return CoverageResult(tuple(results), frozenset(), tuple(warnings))
+def plan_query(query, settings=None, *, refine=True, approximate=False):
+    """Filter by index envelopes before checking actual cell and timestamp availability."""
+    from storage.ingest_data.publication import store_snapshot
 
-
-def plan_query(
-    query: Query | Mapping[str, Any],
-    settings: Settings | None = None,
-) -> QueryPlan:
-    """Plan against the shared product index and per-grid bucket lookups."""
     settings = settings or get_settings()
-    normalized = query if isinstance(query, Query) else normalize_query(query, settings)
-    requested = determine_requested_data_grid(normalized)
-    index_records = _read_jsonl(settings.product_index)
-    datasets = {
-        record["dataset_variant_id"]: record
-        for record in _read_jsonl(settings.datasets_catalog)
+    with store_snapshot(settings):
+        return _plan(query, settings, refine=refine, approximate=approximate)
+
+
+def _plan(query, settings, *, refine=True, approximate=False):
+    from storage.query_data.fallback import (
+        domain_grid, is_combined, local_combined, requested_mask, retained_blocks,
+    )
+    from storage.query_data.layout import query_stop, refine_group
+
+    q = query if isinstance(query, Query) else normalize_query(query, settings)
+    if not q.dataset or not q.repository:
+        raise ValueError("Specify a dataset and repository")
+    requested = determine_requested_data_grid(q)
+    index = _read_jsonl(settings.product_index)
+    variants = {
+        row["dataset_variant_id"]: row
+        for row in _read_jsonl(settings.datasets_catalog)
+        if row["repository"] == q.repository and row["dataset"] == q.dataset
+        and (row.get("additional_parameters") or {}) == q.additional_parameters
+        and q.variable in row["variables"]
     }
-    overlapping_buckets = _overlapping_base_buckets(normalized.region, settings)
-    lookup_cache: dict[str, tuple[dict[str, Any], ...]] = {}
-    matches = []
-    for raw_record in index_records:
-        dataset = datasets.get(raw_record.get("dataset_variant_id"))
-        if dataset is None:
+    buckets = _overlapping_base_buckets(q.region, settings)
+    stop = query_stop(q)
+    matches, lookups = [], {}
+    for record in index:
+        variant = variants.get(record["dataset_variant_id"])
+        if not variant or record["variable"] != q.variable or record.get("stale"):
             continue
-        parameters = dataset.get("additional_parameters") or {}
-        if raw_record.get("variable") != normalized.variable:
+        meta = variant["variables"][q.variable]
+        native = meta["source_temporal_resolution"]
+        resolution = record.get("cadence") or RESOLUTIONS.get(
+            record["temporal_resolution"], native
+        )
+        # A month/year label can precede a query intersecting its interval.
+        start = datetime.fromisoformat(record["time_start"])
+        end = datetime.fromisoformat(record["time_end"])
+        if start >= stop or _next_time_label(end, resolution) <= q.time_start:
             continue
-        if raw_record.get("coarseness_factor") != requested.coarseness_factor:
-            continue
-        if raw_record.get("temporal_resolution") != requested.time_unit:
-            continue
-        if not _record_overlaps_time(raw_record, normalized):
-            continue
-        if (
-            normalized.repository is not None
-            and dataset["repository"] != normalized.repository
-        ):
-            continue
-        if normalized.dataset is not None and dataset["dataset"] != normalized.dataset:
-            continue
-        if any(
-            parameters.get(name) != value
-            for name, value in normalized.additional_parameters.items()
-        ):
-            continue
-        grid_id = raw_record["grid_id"]
-        if grid_id not in lookup_cache:
-            lookup_cache[grid_id] = _read_jsonl(
-                settings.bucket_lookup_dir / f"{grid_id}.jsonl"
-            )
+        gid = record["grid_id"]
+        if gid not in lookups:
+            lookups[gid] = _read_jsonl(settings.bucket_lookup_dir / f"{gid}.jsonl")
         windows = []
-        for lookup in lookup_cache[grid_id]:
-            if lookup["bucket_id"] not in overlapping_buckets:
-                continue
-            intersection = _intersect_window(raw_record, lookup)
-            if intersection is not None:
-                windows.append(intersection)
-        if not windows:
-            continue
-        source_resolution = (
-            dataset.get("variables", {})
-            .get(normalized.variable, {})
-            .get("source_temporal_resolution")
-        )
-        matches.append(
-            {
-                **raw_record,
-                "repository": dataset["repository"],
-                "dataset": dataset["dataset"],
-                "additional_parameters": parameters,
-                "source_temporal_resolution": source_resolution,
-                "query_windows": windows,
-            }
-        )
-    matching = tuple(matches)
-    groups = _group_partitions(matching)
-    coverage = _partition_coverage(
-        normalized,
-        requested,
-        overlapping_buckets,
-        groups,
-    )
-    return QueryPlan(
-        query=normalized,
-        requested_data_grid=requested,
-        index_records=index_records,
-        overlapping_bucket_ids=overlapping_buckets,
-        matching_blocks=matching,
-        block_groups=groups,
-        coverage=coverage,
-    )
+        for lookup in lookups[gid]:
+            if lookup["bucket_id"] in buckets:
+                window = _intersect_window(record, lookup, q.coarseness_factor)
+                if window:
+                    windows.append(window)
+        if windows:
+            matches.append(dict(
+                record, repository=q.repository, dataset=q.dataset,
+                additional_parameters=q.additional_parameters,
+                source_temporal_resolution=native, cadence=resolution,
+                units=meta.get("units"), spatial_resolution=meta.get("spatial_resolution"),
+                aggregation=meta.get("aggregation", "average"),
+                query_windows=windows,
+            ))
+    coverage, warnings = [], []
+    if not refine:
+        groups = _group_partitions(tuple(matches))
+    else:
+        def refine_matches():
+            groups = _group_partitions(tuple(matches))
+            return groups, [refine_group(q, g, settings, approximate) for g in groups]
+
+        def needs_data():
+            return not coverage or any(item.miss_set for item in coverage)
+
+        # Prefer published products, then retained statistics for the same dataset.
+        groups, coverage = refine_matches()
+        if needs_data():
+            extra = list(retained_blocks(q, settings, index))
+            if extra:
+                matches.extend(extra)
+                groups, coverage = refine_matches()
+        if needs_data() and is_combined(q, settings):
+            extra = list(local_combined(q, settings, matches))
+            if extra:
+                matches.extend(extra)
+                groups, coverage = refine_matches()
+        matches = []
+        for item in coverage:
+            selected = {c.block for s in item.layout.selections for c in s.inputs}
+            matches.extend(item.group.blocks[i] for i in sorted(selected))
+            warnings.extend(item.warnings)
+    missing = frozenset()
+    grid = domain_grid(q, settings) if refine and not groups else None
+    if not groups and (grid is None or requested_mask(grid, q).any()):
+        warnings.append("No usable products overlap the requested region and time.")
+        missing = frozenset({("region", q.time_start)})
+    return QueryPlan(q, requested, index, buckets, tuple(matches), groups,
+                     CoverageResult(tuple(coverage), missing, tuple(dict.fromkeys(warnings))))

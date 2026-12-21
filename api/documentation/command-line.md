@@ -124,12 +124,17 @@ Polar-is $ plot sst find-time gt 281
 Polar-is $ plot sst find-area le 275
 ```
 
-The CLI submits a job, reports its state, and downloads one PNG for each
-returned dataset result. Multiple files are expected when a query matches
-multiple datasets or parameter combinations.
+The CLI submits a job, reports its state, and downloads one PNG per result
+group. Find plots show only values passing the predicate. Each data object
+must specify a dataset and all its dataset parameters.
 
-PNG generation requires the Polar-is server (administrator)—not the CLI computer 
-(user)—to install the optional plotting dependencies.
+When the selected data are unavailable, review the provider dates, area or
+domain, retained levels, and estimated sizes. Answer `yes` to approve the
+download. If you decline, a second prompt offers labelled estimates from
+coarser data. Declining both returns available results and warnings.
+The same prompts apply to NetCDF jobs.
+
+The server needs the optional plotting dependencies for PNG generation.
 
 ## Download data
 

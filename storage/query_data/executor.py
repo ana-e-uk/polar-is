@@ -4,28 +4,26 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from collections import defaultdict
 from functools import lru_cache
 import json
 import operator
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
-from polaris.config import Settings, get_settings
+from polaris.config import get_settings
 from storage.catalog import stable_128_bit_id
-from storage.ingest_data.aggregate_data import (
-    AGGREGATE_STATISTICS,
-    add_aggregate_statistics,
-)
+from storage.ingest_data.publication import store_snapshot
+from storage.query_data.layout import end, open_block
+from storage.query_data.reads import read_points
 from storage.query_data.query_data import (
-    BlockGroupCoverage,
-    BoundingBox,
     MatchingBlockGroup,
     Query,
     QueryPlan,
-    plan_query,
+    _plan,
 )
 
 
@@ -77,336 +75,6 @@ def _group_id(group: MatchingBlockGroup) -> str:
     )
 
 
-def _coarsen_coordinate(
-    coordinate: xr.DataArray,
-    factor: int,
-    *,
-    circular: bool = False,
-) -> xr.DataArray:
-    if factor == 1:
-        return coordinate
-    windows = {
-        dimension: factor
-        for dimension in ("y", "x")
-        if dimension in coordinate.dims
-    }
-    if circular:
-        radians = np.deg2rad(coordinate)
-        sine = np.sin(radians).coarsen(windows, boundary="pad").mean()
-        cosine = np.cos(radians).coarsen(windows, boundary="pad").mean()
-        result = np.rad2deg(np.arctan2(sine, cosine)) % 360
-    else:
-        result = coordinate.coarsen(windows, boundary="pad").mean()
-    result.attrs = coordinate.attrs.copy()
-    return result
-
-
-def _product_grid(grid: xr.Dataset, factor: int) -> xr.Dataset:
-    latitude = _coarsen_coordinate(grid["latitude"], factor)
-    longitude = _coarsen_coordinate(
-        grid["longitude"], factor, circular=True
-    )
-    result = xr.Dataset(coords={"latitude": latitude, "longitude": longitude})
-    result["cell_area"] = grid["cell_area"].coarsen(
-        {"y": factor, "x": factor}, boundary="pad"
-    ).sum()
-    for name in ("projection_x", "projection_y"):
-        if name in grid.coords:
-            result = result.assign_coords(
-                {name: _coarsen_coordinate(grid[name], factor)}
-            )
-    if "crs" in grid:
-        result = result.assign_coords(crs=grid["crs"])
-    return result
-
-
-def _spatial_mask(data: xr.Dataset, region: BoundingBox) -> xr.DataArray:
-    latitude, longitude = xr.broadcast(data["latitude"], data["longitude"])
-    latitude = latitude.transpose("y", "x")
-    longitude = (longitude % 360).transpose("y", "x")
-    latitude_mask = (latitude >= region.south) & (latitude <= region.north)
-    if region.west < region.east:
-        longitude_mask = (longitude >= region.west) & (longitude <= region.east)
-    elif region.west > region.east:
-        longitude_mask = (longitude >= region.west) | (longitude <= region.east)
-    else:
-        longitude_mask = xr.ones_like(longitude, dtype=bool)
-    return latitude_mask & longitude_mask
-
-
-def _local_slice(
-    global_start: int,
-    global_stop: int,
-    partition_start: int,
-    factor: int,
-) -> slice:
-    start = max(0, (global_start - partition_start) // factor)
-    stop = max(start + 1, int(np.ceil((global_stop - partition_start) / factor)))
-    return slice(start, stop)
-
-
-def _spatial_extent(mask: xr.DataArray) -> tuple[slice, slice] | None:
-    """Return the smallest y/x rectangle containing every true cell."""
-    y_indices = np.flatnonzero(mask.any(dim="x").values)
-    x_indices = np.flatnonzero(mask.any(dim="y").values)
-    if not y_indices.size or not x_indices.size:
-        return None
-    return (
-        slice(int(y_indices[0]), int(y_indices[-1] + 1)),
-        slice(int(x_indices[0]), int(x_indices[-1] + 1)),
-    )
-
-
-def _required_statistics(query: Query) -> tuple[str, ...]:
-    if query.aggregation_method == "mean":
-        return ("polaris_weighted_sum", "polaris_weight_sum")
-    if query.aggregation_method == "min":
-        return ("polaris_min",)
-    return ("polaris_max",)
-
-
-@lru_cache(maxsize=16)
-def _cached_grid(path: str, modified_ns: int) -> xr.Dataset:
-    """Load one immutable canonical grid once per process and file version."""
-    del modified_ns
-    with xr.open_dataset(path) as opened:
-        return opened.load()
-
-
-def _load_grid(path: Path) -> xr.Dataset:
-    return _cached_grid(str(path), path.stat().st_mtime_ns)
-
-
-def _read_partition(
-    plan: QueryPlan,
-    group: MatchingBlockGroup,
-    record: dict[str, Any],
-    grid: xr.Dataset,
-    storage_root: Path,
-) -> xr.Dataset | None:
-    factor = int(record["coarseness_factor"])
-    product_grid = _product_grid(grid, factor)
-    windows = record["query_windows"]
-    y_start = min(window["grid_y_start"] for window in windows)
-    y_stop = max(window["grid_y_stop"] for window in windows)
-    x_start = min(window["grid_x_start"] for window in windows)
-    x_stop = max(window["grid_x_stop"] for window in windows)
-    y_slice = _local_slice(
-        y_start, y_stop, int(record["grid_y_start"]), factor
-    )
-    x_slice = _local_slice(
-        x_start, x_stop, int(record["grid_x_start"]), factor
-    )
-    grid_y_offset = int(record["grid_y_start"]) // factor
-    grid_x_offset = int(record["grid_x_start"]) // factor
-    grid_slice = product_grid.isel(
-        y=slice(grid_y_offset + y_slice.start, grid_y_offset + y_slice.stop),
-        x=slice(grid_x_offset + x_slice.start, grid_x_offset + x_slice.stop),
-    )
-    # Bucket lookup windows are only a coarse first pass. Refine them against
-    # the canonical coordinates before opening product variables so a small
-    # regional query reads only intersecting NetCDF chunks.
-    exact_extent = _spatial_extent(_spatial_mask(grid_slice, plan.query.region))
-    if exact_extent is None:
-        return None
-    exact_y, exact_x = exact_extent
-    y_slice = slice(y_slice.start + exact_y.start, y_slice.start + exact_y.stop)
-    x_slice = slice(x_slice.start + exact_x.start, x_slice.start + exact_x.stop)
-    grid_slice = grid_slice.isel(y=exact_y, x=exact_x)
-
-    path = storage_root / record["relative_path"]
-    required_statistics = _required_statistics(plan.query)
-    with xr.open_dataset(path) as opened:
-        selected = opened.sel(
-            timestamp=slice(plan.query.time_start, plan.query.time_end)
-        ).isel(y=y_slice, x=x_slice)
-        if all(name in selected for name in required_statistics):
-            selected = selected[list(required_statistics)]
-        elif plan.query.variable in selected:
-            selected = selected[[plan.query.variable]]
-        else:
-            raise ValueError(
-                f"Product {record['partition_id']} is missing variables for "
-                f"{plan.query.aggregation_method!r} aggregation"
-            )
-        data = selected.load()
-    if data.sizes.get("timestamp", 0) == 0:
-        return None
-
-    data = data.assign_coords(
-        latitude=grid_slice["latitude"],
-        longitude=grid_slice["longitude"],
-    )
-    for name in ("projection_x", "projection_y", "crs"):
-        if name in grid_slice:
-            data = data.assign_coords({name: grid_slice[name]})
-    if not all(name in data for name in required_statistics):
-        data = add_aggregate_statistics(
-            data,
-            plan.query.variable,
-            grid_slice["cell_area"].reset_coords(drop=True),
-        )
-    mask = _spatial_mask(data, plan.query.region)
-    if not bool(mask.any().item()):
-        return None
-    if plan.query.aggregation_method == "mean":
-        valid = data["polaris_weight_sum"] > 0
-    else:
-        valid = data[required_statistics[0]].notnull()
-    if "timestamp" in valid.dims:
-        valid = valid.any(dim="timestamp")
-    populated_extent = _spatial_extent(mask & valid)
-    if populated_extent is None:
-        return None
-    populated_y, populated_x = populated_extent
-    data = data.isel(y=populated_y, x=populated_x)
-    mask = mask.isel(y=populated_y, x=populated_x)
-    grid_slice = grid_slice.isel(y=populated_y, x=populated_x)
-    y_slice = slice(
-        y_slice.start + populated_y.start,
-        y_slice.start + populated_y.stop,
-    )
-    x_slice = slice(
-        x_slice.start + populated_x.start,
-        x_slice.start + populated_x.stop,
-    )
-    for name, variable in tuple(data.data_vars.items()):
-        if {"y", "x"}.issubset(variable.dims):
-            data[name] = variable.where(mask)
-
-    local_y = np.arange(y_slice.start, y_slice.stop)
-    local_x = np.arange(x_slice.start, x_slice.stop)
-    global_y = int(record["grid_y_start"]) + local_y * factor
-    global_x = int(record["grid_x_start"]) + local_x * factor
-    return data.rename({"y": "grid_y", "x": "grid_x"}).assign_coords(
-        grid_y=global_y,
-        grid_x=global_x,
-    )
-
-
-def _get_data(
-    plan: QueryPlan,
-    group: MatchingBlockGroup,
-    settings: Settings | None = None,
-) -> tuple[xr.Dataset | None, tuple[dict[str, Any], ...], tuple[str, ...]]:
-    """Read, slice, mask, and combine one group of time partitions."""
-    settings = settings or get_settings()
-    grid_path = settings.grids_dir / f"{group.grid_id}.nc"
-    partitions = []
-    used = []
-    warnings = []
-    grid = _load_grid(grid_path)
-    for record in group.blocks:
-        data = _read_partition(
-            plan,
-            group,
-            record,
-            grid,
-            settings.products_dir.parent,
-        )
-        if data is None:
-            warnings.append(
-                f"Partition {record['partition_id']} had no data after cropping."
-            )
-            continue
-        partitions.append(data)
-        used.append(record)
-    if not partitions:
-        return None, tuple(used), tuple(warnings)
-    combined = xr.concat(
-        partitions,
-        dim="timestamp",
-        join="exact",
-        data_vars="all",
-        coords="minimal",
-        compat="override",
-        combine_attrs="override",
-    ).sortby("timestamp")
-    timestamps = combined.get_index("timestamp")
-    combined = combined.isel(timestamp=~timestamps.duplicated())
-    return combined, tuple(used), tuple(warnings)
-
-
-def _requested_values(data: xr.Dataset, query: Query) -> xr.DataArray:
-    if query.aggregation_method == "mean":
-        weights = data["polaris_weight_sum"]
-        values = (data["polaris_weighted_sum"] / weights).where(weights > 0)
-    elif query.aggregation_method == "min":
-        values = data["polaris_min"]
-    else:
-        values = data["polaris_max"]
-    values = values.rename(query.variable)
-    for statistic in AGGREGATE_STATISTICS:
-        if statistic in data and data[statistic].attrs:
-            values.attrs = data[statistic].attrs.copy()
-            break
-    return values
-
-
-def _collapse_data(
-    data: xr.Dataset,
-    query: Query,
-    dimensions: str | tuple[str, ...],
-) -> xr.Dataset:
-    if query.aggregation_method == "mean":
-        weighted_sum = data["polaris_weighted_sum"].sum(
-            dimensions, skipna=True, min_count=1
-        )
-        weight_sum = data["polaris_weight_sum"].sum(
-            dimensions, skipna=True, min_count=1
-        )
-        values = (weighted_sum / weight_sum).where(weight_sum > 0)
-    elif query.aggregation_method == "min":
-        values = data["polaris_min"].min(dimensions, skipna=True)
-    else:
-        values = data["polaris_max"].max(dimensions, skipna=True)
-    values = values.rename(query.variable)
-    statistic = {
-        "mean": "polaris_weighted_sum",
-        "min": "polaris_min",
-        "max": "polaris_max",
-    }[query.aggregation_method]
-    values.attrs = data[statistic].attrs.copy()
-    return values.to_dataset()
-
-
-def _apply_predicate(data: xr.Dataset, query: Query) -> xr.Dataset:
-    operations = {
-        "lt": operator.lt,
-        "le": operator.le,
-        "eq": operator.eq,
-        "ne": operator.ne,
-        "ge": operator.ge,
-        "gt": operator.gt,
-    }
-    values = data[query.variable]
-    result = data.copy()
-    result["matches"] = values.notnull() & operations[query.predicate](
-        values, query.filter_value
-    )
-    result["matches"].attrs = {
-        "predicate": query.predicate,
-        "filter_value": query.filter_value,
-    }
-    return result
-
-
-def _compute_result(data: xr.Dataset, query: Query) -> xr.Dataset:
-    if query.function == "get-data":
-        return _requested_values(data, query).to_dataset()
-    if query.function == "timeseries":
-        return _collapse_data(data, query, ("grid_y", "grid_x"))
-    if query.function == "heatmap":
-        return _collapse_data(data, query, "timestamp")
-    if query.function == "find-time":
-        return _apply_predicate(
-            _collapse_data(data, query, ("grid_y", "grid_x")), query
-        )
-    if query.function == "find-area":
-        return _apply_predicate(_collapse_data(data, query, "timestamp"), query)
-    raise ValueError(f"Unsupported function: {query.function!r}")
-
-
 def _source_info(
     group: MatchingBlockGroup,
     records: tuple[dict[str, Any], ...],
@@ -422,7 +90,9 @@ def _source_info(
         variable=group.variable,
         additional_parameters=group.additional_parameters,
         native_temporal_resolutions=source_resolutions,
-        native_spatial_resolutions=(),
+        native_spatial_resolutions=tuple(dict.fromkeys(
+            r["spatial_resolution"] for r in records if r.get("spatial_resolution") is not None
+        )),
         partition_ids=tuple(record["partition_id"] for record in records),
     )
 
@@ -470,60 +140,267 @@ def _write_result(data: xr.Dataset, path: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def execute_query(
-    query: Query | Mapping[str, Any],
-    settings: Settings | None = None,
-    output_dir: Path | None = None,
-) -> QueryResult:
-    """Plan and execute one query, returning one NetCDF result per group."""
+OPERATIONS = {
+    "lt": operator.lt, "le": operator.le, "eq": operator.eq,
+    "ne": operator.ne, "ge": operator.ge, "gt": operator.gt,
+}
+
+
+def _batches(cells, maximum=1_000_000):
+    """Bound temporary point and weight arrays while keeping each contiguous run intact."""
+    start = size = 0
+    for i, cell in enumerate(cells):
+        if size and size + cell.length > maximum:
+            yield cells[start:i]
+            start, size = i, 0
+        size += cell.length
+    if size:
+        yield cells[start:]
+
+
+def _reduce_runs(data, cells, row, variable, layout, method, options):
+    """Gather paired coordinates and reduce each run using its sufficient statistics."""
+    labels = data.get_index("timestamp").get_indexer([c.stamp for c in cells])
+    if np.any(labels < 0):
+        raise ValueError("The product time runs disagree with the stored labels")
+    lengths = np.array([c.length for c in cells])
+    offsets = np.cumsum(lengths) - lengths
+    positions = np.arange(lengths.sum()) + np.repeat(labels - offsets, lengths)
+    y = np.repeat([c.y for c in cells], lengths)
+    x = np.repeat([c.x for c in cells], lengths)
+
+    def read(name):
+        return read_points(data[name], (positions, y, x), options)
+
+    if method == "bounds":
+        first, second = read("polaris_min"), read("polaris_max")
+    elif variable in data:
+        values = read(variable)
+        if row["aggregation"] == "average" and method not in ("min", "max"):
+            factor = int(row["coarseness_factor"])
+            area = layout.grid.cell_area.values
+            if factor != layout.factor:
+                area = layout.native_area
+            weights = area[y + row["grid_y_start"] // factor, x + row["grid_x_start"] // factor]
+        else:
+            weights = np.ones(len(y))
+        second = np.where(np.isnan(values), 0, weights)
+        first = values if method in ("min", "max") else np.where(second, values * second, 0)
+    elif method in ("min", "max"):
+        first = read(f"polaris_{method}")
+        second = (~np.isnan(first)).astype(float)
+    elif row["aggregation"] == "average" and row.get("support"):
+        area = layout.native_area[y + row["grid_y_start"], x + row["grid_x_start"]]
+        first, second = read("polaris_sum") * area, read("polaris_count") * area
+    elif row["aggregation"] == "average":
+        first, second = read("polaris_weighted_sum"), read("polaris_weight_sum")
+    else:
+        first, second = read("polaris_sum"), read("polaris_count")
+    if len(positions) != len(cells):
+        reducer = {"min": np.fmin, "max": np.fmax}.get(method, np.add)
+        first = reducer.reduceat(first, offsets)
+        second = np.add.reduceat(second, offsets)
+    return zip(cells, zip(first, second))
+
+
+def _read_cells(refs, group, settings, layout, method):
+    """Gather selected positions in batches, reading only the necessary fields."""
+    by_file = defaultdict(set)
+    for ref in refs:
+        by_file[ref.block].add(ref)
+    result = {}
+    for i, cells in by_file.items():
+        cells = sorted(cells, key=lambda c: (c.stamp, c.y, c.x))
+        row = group.blocks[i]
+        with open_block(settings.products_dir.parent, row) as data:
+            options = settings.access.get("netcdf_reads", {})
+            for batch in _batches(cells):
+                result.update(_reduce_runs(data, batch, row, group.variable, layout, method, options))
+    return result
+
+
+def _output_key(query, target):
+    y, x, stamp = target
+    if query.function in ("timeseries", "find-time"):
+        return stamp
+    if query.function in ("heatmap", "find-area"):
+        return y, x
+    return target
+
+
+def complete_guards(query, layout):
+    """Use bounds only for outputs where every contributing selection has a guard."""
+    if not layout.guards:
+        return {}
+    guards = defaultdict(set)
+    for sel in layout.selections:
+        guards[_output_key(query, sel.target)].add(layout.guards.get(sel.target))
+    return {k: refs for k, refs in guards.items() if None not in refs}
+
+
+def _prune(query, group, settings, layout):
+    """Reject an entire output only if all contributions prove the predicate impossible."""
+    if not layout.guards:
+        return set(), set()
+    complete = complete_guards(query, layout)
+    bounds = _read_cells((r for refs in complete.values() for r in refs),
+                         group, settings, layout, "bounds")
+    rejected = set()
+    for key, refs in complete.items():
+        valid = [(a, b) for a, b in map(bounds.get, refs) if not np.isnan(a + b)]
+        if not valid:
+            rejected.add(key)
+            continue
+        lo = min(a for a, b in valid)
+        hi = max(b for a, b in valid)
+        value = query.filter_value
+        possible = {
+            "lt": lo < value, "le": lo <= value, "gt": hi > value, "ge": hi >= value,
+            "eq": lo <= value <= hi, "ne": lo != value or hi != value,
+        }
+        if not possible[query.predicate]:
+            rejected.add(key)
+    return rejected, {r.block for r in bounds}
+
+
+@lru_cache(maxsize=2048)
+def _samples(stamp, cadence, native):
+    """Count expected native observations in one calendar cell, including leap days."""
+    if cadence == native:
+        return 1
+    if native == "1MS":
+        return 12
+    return (end(stamp, cadence) - stamp) / (end(stamp, native) - stamp)
+
+
+def _estimate_weight(layout, row, target, ref, observed):
+    """Project the parent's valid area-time fraction onto the requested cell."""
+    y, x, stamp = target
+    f = row["coarseness_factor"]
+    a, b = y // f * f, x // f * f
+    parent = layout.native_area[a:a+f, b:b+f].sum()
+    area = layout.grid.cell_area.values[y//layout.factor, x//layout.factor]
+    expected = parent * _samples(ref.stamp, row["cadence"], layout.native)
+    return observed / expected * area * _samples(stamp, layout.cadence, layout.native)
+
+
+def _compute_result(query, group, settings, layout):
+    """Resample source contributions first, then apply the requested query operation."""
+    rejected, used = _prune(query, group, settings, layout)
+    selections = [sel for sel in layout.selections if _output_key(query, sel.target) not in rejected]
+    raw = query.function == "get-data"
+    aggregation = group.blocks[0]["aggregation"]
+    native_cells = layout.factor == 1 and layout.cadence == layout.native
+    method = query.aggregation_method
+    if raw:
+        method = "sum" if aggregation == "accumulated" else "mean"
+    reads = _read_cells((ref for sel in selections for ref in sel.inputs),
+                        group, settings, layout, method)
+    used.update(r.block for r in reads)
+    series = query.function in ("timeseries", "find-time")
+    ys, xs = (sorted({p[i] for p in layout.positions}) for i in (0, 1))
+    ti = {t: i for i, t in enumerate(layout.times)}
+    yi, xi = ({v: i for i, v in enumerate(axis)} for axis in (ys, xs))
+    dims, coords, shape = [], {}, []
+    if series or raw:
+        dims.append("timestamp")
+        shape.append(len(ti))
+        coords["timestamp"] = list(layout.times)
+    if not series:
+        grid = layout.grid.isel(y=np.array(ys)//layout.factor, x=np.array(xs)//layout.factor)
+        grid = grid.rename(y="grid_y", x="grid_x").assign_coords(grid_y=ys, grid_x=xs)
+        coords.update(grid.coords)
+        dims.extend(["grid_y", "grid_x"])
+        shape.extend((len(ys), len(xs)))
+    numerator = np.zeros(shape)
+    weight = np.zeros(shape)
+    coverage = np.zeros(shape)
+    estimated = np.zeros(shape, dtype=np.uint8)
+    for sel in selections:
+        y, x, stamp = sel.target
+        index = ((ti[stamp],) if series or raw else ()) + (() if series else (yi[y], xi[x]))
+        ref = sel.inputs[0]
+        if sel.estimate is not None:
+            estimated[index] = 1
+        else:
+            coverage[index] += sel.size * ref.count / ref.expected
+        values = [(a, b) for a, b in map(reads.get, sel.inputs) if b > 0]
+        if not values:
+            continue
+        if method in ("min", "max"):
+            reduce = min if method == "min" else max
+            number = reduce(a for a, b in values)
+            if weight[index]:
+                number = reduce(number, numerator[index])
+            numerator[index], weight[index] = number, 1
+            continue
+        total = sum(a for a, b in values)
+        divisor = sum(b for a, b in values)
+        if aggregation == "average":
+            if method == "sum" and not raw:
+                if native_cells and not series and sel.estimate is None:
+                    total /= layout.native_area[y, x]
+                else:
+                    total /= divisor
+                divisor = 1
+            elif sel.estimate is not None:
+                total = total / divisor
+                divisor = _estimate_weight(layout, group.blocks[ref.block], sel.target, ref, divisor)
+                total *= divisor
+        else:
+            total *= sel.estimate if sel.estimate is not None else 1
+            if not native_cells or sel.estimate is not None:
+                divisor = 1
+        numerator[index] += total
+        weight[index] += divisor
+    divide = method == "mean"
+    result = np.divide(numerator, weight if divide else 1, out=np.full(shape, np.nan), where=weight > 0)
+    count = 1 if raw else len(layout.positions) if series else len(layout.times)
+    data = xr.Dataset({query.variable: (dims, result),
+                       "spatial_coverage_percent": (dims, coverage * 100 / count)}, coords=coords)
+    if estimated.any():
+        data["estimated"] = (dims, estimated)
+    if group.blocks[0].get("units"):
+        data[query.variable].attrs["units"] = group.blocks[0]["units"]
+    if "crs" in data.coords:
+        data[query.variable].attrs["grid_mapping"] = "crs"
+    if query.function.startswith("find-"):
+        valid = np.isfinite(result) & OPERATIONS[query.predicate](result, query.filter_value)
+        if series:
+            data = data.isel(timestamp=valid)
+        else:
+            y, x = np.nonzero(valid)
+            data = data.isel(grid_y=xr.DataArray(y, dims="cell"), grid_x=xr.DataArray(x, dims="cell"))
+        data.attrs.update(predicate=query.predicate, filter_value=query.filter_value)
+    return data, tuple(group.blocks[i] for i in sorted(used))
+
+
+def execute_query(query, settings=None, output_dir=None, *, approximate=False):
+    """Read one consistent snapshot and never initiate transfers from the executor."""
     settings = settings or get_settings()
-    plan = plan_query(query, settings)
+    with store_snapshot(settings):
+        plan = _plan(query, settings, approximate=approximate)
+        return execute_plan(plan, settings, output_dir)
+
+
+def execute_plan(plan, settings, output_dir=None):
+    """Materialize a refined plan while the caller holds a store snapshot."""
     query_id = _query_id(plan.query)
     output_dir = Path(output_dir or settings._query_results)
-    coverage_by_group = {
-        id(coverage.group): coverage for coverage in plan.coverage.groups
-    }
     results = []
-    warnings = list(plan.coverage.warnings)
-    for group in plan.block_groups:
-        coverage: BlockGroupCoverage = coverage_by_group[id(group)]
-        source_data, records, reading_warnings = _get_data(plan, group, settings)
-        warnings.extend(reading_warnings)
-        if source_data is None:
-            warnings.append(
-                f"No data could be read for {group.repository}/{group.dataset}."
-            )
+    for coverage in plan.coverage.groups:
+        group = coverage.group
+        if not coverage.layout.selections:
             continue
+        data, records = _compute_result(plan.query, group, settings, coverage.layout)
         group_id = _group_id(group)
-        result_data = _decorate_result(
-            _compute_result(source_data, plan.query),
-            plan,
-            group,
-            query_id,
-            group_id,
-            records,
-        )
+        data = _decorate_result(data, plan, group, query_id, group_id, records)
         path = output_dir / query_id / plan.query.function / f"{group_id}.nc"
-        _write_result(result_data, path)
-        source = _source_info(group, records)
-        results.append(
-            GroupResult(
-                group_id=group_id,
-                data=result_data,
-                file_path=path,
-                source=source,
-                units=result_data[plan.query.variable].attrs.get("units"),
-                grid_id=group.grid_id,
-                grid_window=group.grid_window,
-                hit_set=coverage.hit_set,
-                miss_set=coverage.miss_set,
-                warnings=coverage.warnings + reading_warnings,
-            )
-        )
-    return QueryResult(
-        query_id=query_id,
-        function=plan.query.function,
-        groups=tuple(results),
-        unmatched_miss_set=plan.coverage.unmatched_miss_set,
-        warnings=tuple(warnings),
-    )
+        _write_result(data, path)
+        results.append(GroupResult(
+            group_id, data, path, _source_info(group, records),
+            data[plan.query.variable].attrs.get("units"), group.grid_id, group.grid_window,
+            coverage.hit_set, coverage.miss_set, coverage.warnings,
+        ))
+    return QueryResult(query_id, plan.query.function, tuple(results),
+                       plan.coverage.unmatched_miss_set, plan.coverage.warnings)

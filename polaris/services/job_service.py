@@ -14,10 +14,12 @@ from uuid import uuid4
 
 from polaris.config import Settings
 from polaris.services.query_service import (
+    ApprovalRequired,
     OutputArtifact,
     QueryArtifacts,
     execute_job,
     validate_job_request,
+    reviewed_download,
 )
 from polaris.services.query_log import append_query_log, normalize_query_client
 
@@ -51,6 +53,8 @@ class Job:
     error: dict[str, str] | None = None
     cancellation_requested: bool = False
     future: Future | None = None
+    proposal: dict | None = None
+    decision: str | None = None
 
 
 class JobNotFound(KeyError):
@@ -107,13 +111,13 @@ class JobService:
         self.cleanup_expired()
         with self._lock:
             total_active = sum(
-                job.status in {"queued", "running"} for job in self._jobs.values()
+                job.status in {"queued", "running", "awaiting_approval"} for job in self._jobs.values()
             )
             if total_active >= self.max_active_jobs:
                 raise JobQueueFull("Polar-is is busy; try again shortly")
             if enforce_owner_limit:
                 active = sum(
-                    job.owner == owner and job.status in {"queued", "running"}
+                    job.owner == owner and job.status in {"queued", "running", "awaiting_approval"}
                     for job in self._jobs.values()
                 )
                 if active >= self.max_queued_per_owner + 1:
@@ -150,9 +154,20 @@ class JobService:
         active_marker = output_root / ".active"
         active_marker.touch()
         try:
+            if job.decision == "download":
+                from polaris.services.acquisition import acquire
+
+                acquire(job.query, job.proposal, settings, review=reviewed_download)
             completed: QueryArtifacts = execute_job(
-                job.job_id, job.query, job.requested_outputs, settings
+                job.job_id, job.query, job.requested_outputs, settings, job.decision
             )
+        except ApprovalRequired as pending:
+            with self._lock:
+                job.status = "cancelled" if job.cancellation_requested else "awaiting_approval"
+                job.proposal = pending.proposal
+                job.output_root = output_root
+                job.expires_at = _now() + self.result_ttl
+            return
         except Exception as error:
             with self._lock:
                 job.output_root = settings._query_results / "jobs" / job.job_id
@@ -188,13 +203,29 @@ class JobService:
                 raise JobAccessDenied(job_id)
             return job
 
+    def decide(self, job_id, owner, proposal_id, decision, settings):
+        """Resume exactly one owned, unexpired proposal without logging a second query."""
+        with self._lock:
+            job = self.get(job_id, owner)
+            if job.status != "awaiting_approval" or job.proposal["id"] != proposal_id:
+                raise ValueError("This proposal is no longer pending")
+            if decision not in ("download", "decline", "estimate"):
+                raise ValueError("Choose download, decline or estimate")
+            if decision == "download" and (job.proposal["unavailable_reason"] or not job.proposal["records"]):
+                raise ValueError(job.proposal["unavailable_reason"] or "No available provider")
+            job.decision = decision
+            job.status = "queued"
+            job.expires_at = None
+            job.future = self._executor.submit(self._run, job_id, settings)
+            return job
+
     def cancel(self, job_id: str, owner: str) -> Job:
         job = self.get(job_id, owner)
         with self._lock:
             if job.status in TERMINAL_STATES:
                 return job
             job.cancellation_requested = True
-            if job.future is not None and job.future.cancel():
+            if job.status == "awaiting_approval" or (job.future is not None and job.future.cancel()):
                 job.status = "cancelled"
                 job.completed_at = _now()
                 job.expires_at = job.completed_at + self.result_ttl
@@ -221,6 +252,8 @@ class JobService:
             "completed_at": _iso(job.completed_at),
             "expires_at": _iso(job.expires_at),
         }
+        if job.status == "awaiting_approval":
+            body["proposal"] = job.proposal
         if job.groups:
             body["groups"] = list(job.groups)
         if job.result is not None:

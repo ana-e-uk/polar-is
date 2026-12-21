@@ -177,7 +177,7 @@ def register_variable(record, settings):
 
 
 def _merge_cells(part, path, previous, expected, record, factor, replace):
-    """Overwrite acquired peers and fill only empty cells in derived levels."""
+    """Replace peers and promote incomplete estimates only with complete cells."""
     old = xr.load_dataset(path)
     offsets = {
         axis: (previous[f"grid_{axis}_start"] - record[f"grid_{axis}_start"]) // factor
@@ -195,7 +195,10 @@ def _merge_cells(part, path, previous, expected, record, factor, replace):
     old, part = xr.align(old, part, join="outer", fill_value=fills)
     take = part.polaris_covered_count > 0
     if not replace:
-        take &= old.polaris_covered_count == 0
+        full = expected.assign_coords(y=part.y, x=part.x)
+        take &= (old.polaris_covered_count == 0) | (
+            (old.polaris_covered_count < full) & (part.polaris_covered_count == full)
+        )
     if not take.any().item():
         return None
     merged = part.where(take, old)
