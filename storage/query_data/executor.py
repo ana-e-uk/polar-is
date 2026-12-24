@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from collections import defaultdict
-from functools import lru_cache
 import json
 import math
 import operator
@@ -18,7 +17,7 @@ import xarray as xr
 from polaris.config import get_settings
 from storage.catalog import stable_128_bit_id
 from storage.ingest_data.publication import store_snapshot
-from storage.query_data.layout import end, open_block
+from storage.query_data.layout import open_block, samples_per_period
 from storage.query_data.reads import read_points
 from storage.query_data.query_data import (
     MatchingBlockGroup,
@@ -280,16 +279,6 @@ def _prune(query, group, settings, layout):
     return rejected, {r.block for r in bounds}
 
 
-@lru_cache(maxsize=2048)
-def _samples(stamp, cadence, native):
-    """Count expected native observations in one calendar cell, including leap days."""
-    if cadence == native:
-        return 1
-    if native == "1MS":
-        return 12
-    return (end(stamp, cadence) - stamp) / (end(stamp, native) - stamp)
-
-
 def _estimate_weight(layout, row, target, ref, observed):
     """Project the parent's valid area-time fraction onto the requested cell."""
     y, x, stamp = target
@@ -297,8 +286,8 @@ def _estimate_weight(layout, row, target, ref, observed):
     a, b = y // f * f, x // f * f
     parent = layout.native_area[a:a+f, b:b+f].sum()
     area = layout.grid.cell_area.values[y//layout.factor, x//layout.factor]
-    expected = parent * _samples(ref.stamp, row["cadence"], layout.native)
-    return observed / expected * area * _samples(stamp, layout.cadence, layout.native)
+    expected = parent * samples_per_period(ref.stamp, layout.native, row["cadence"], layout.anchor)
+    return observed / expected * area * samples_per_period(stamp, layout.native, layout.cadence, layout.anchor)
 
 
 def _compute_result(query, group, settings, layout):

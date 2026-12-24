@@ -1,0 +1,577 @@
+{
+  "policy": [
+    {
+      "space": "source",
+      "time": "source",
+      "years": [
+        "current"
+      ]
+    },
+    {
+      "space": "coarsen-4",
+      "time": "source"
+    },
+    {
+      "space": "coarsen-2",
+      "time": "day"
+    },
+    {
+      "space": "source",
+      "time": "month"
+    },
+    {
+      "space": "coarsen-4",
+      "time": "month"
+    },
+    {
+      "space": "coarsen-2",
+      "time": "year"
+    },
+    {
+      "space": "coarsen-4",
+      "time": "year"
+    }
+  ],
+  "runs": {
+    "era_1": {
+      "input_bytes": 1653949,
+      "seconds": 0.906,
+      "peak_process_bytes": 297254912,
+      "managed_bytes": 9183629,
+      "breakdown": {
+        "products": 579417,
+        "continuation": 221422,
+        "grid_and_buckets": 8378342,
+        "indexes": 4448
+      },
+      "product_bytes": {
+        "Source/4": 472086,
+        "Day/2": 107331
+      },
+      "ratio": 5.553,
+      "predicted_bytes": 9198331,
+      "predicted_seconds": 0.82,
+      "queries": [],
+      "rewrites": {}
+    },
+    "era_4": {
+      "input_bytes": 6810668,
+      "seconds": 1.748,
+      "peak_process_bytes": 479821824,
+      "managed_bytes": 11309783,
+      "breakdown": {
+        "products": 2144701,
+        "continuation": 780584,
+        "grid_and_buckets": 8378342,
+        "indexes": 6156
+      },
+      "product_bytes": {
+        "Source/4": 1797348,
+        "Day/2": 347353
+      },
+      "ratio": 1.661,
+      "predicted_bytes": 11357872,
+      "predicted_seconds": 1.61,
+      "queries": [],
+      "rewrites": {
+        "replay": {
+          "preview": {
+            "input_bytes": 6810668,
+            "managed_bytes_before": 11309783,
+            "managed_bytes_after": 11309783,
+            "storage_delta_bytes": 0,
+            "partitions_written": 0,
+            "elapsed_seconds": 1.272,
+            "scope": "Discarded local source preview. Excludes combination and temporary files."
+          },
+          "actual_delta_bytes": 0
+        },
+        "overlap": {
+          "preview": {
+            "input_bytes": 6833774,
+            "managed_bytes_before": 11309783,
+            "managed_bytes_after": 12730701,
+            "storage_delta_bytes": 1420918,
+            "partitions_written": 2,
+            "elapsed_seconds": 1.916,
+            "scope": "Discarded local source preview. Excludes combination and temporary files."
+          },
+          "actual_delta_bytes": 1420918
+        }
+      }
+    },
+    "era_12": {
+      "input_bytes": 20877188,
+      "seconds": 3.918,
+      "peak_process_bytes": 966492160,
+      "managed_bytes": 16945053,
+      "breakdown": {
+        "products": 6280243,
+        "continuation": 2275759,
+        "grid_and_buckets": 8378342,
+        "indexes": 10709
+      },
+      "product_bytes": {
+        "Source/4": 5307832,
+        "Day/2": 972411
+      },
+      "ratio": 0.812,
+      "predicted_bytes": 17116648,
+      "predicted_seconds": 3.71,
+      "queries": [],
+      "rewrites": {}
+    },
+    "carra_1": {
+      "input_bytes": 24711258,
+      "seconds": 5.702,
+      "peak_process_bytes": 576389120,
+      "managed_bytes": 28778408,
+      "breakdown": {
+        "products": 5479637,
+        "continuation": 4512793,
+        "grid_and_buckets": 18759845,
+        "indexes": 26133
+      },
+      "product_bytes": {
+        "Source/4": 3580760,
+        "Day/2": 1898877
+      },
+      "ratio": 1.165,
+      "predicted_bytes": 28459434,
+      "predicted_seconds": 5.39,
+      "queries": [],
+      "rewrites": {}
+    },
+    "era_validation": {
+      "input_bytes": 23732735,
+      "seconds": 5.159,
+      "peak_process_bytes": 690454528,
+      "managed_bytes": 18384961,
+      "breakdown": {
+        "products": 7364860,
+        "continuation": 2626967,
+        "grid_and_buckets": 8378342,
+        "indexes": 14792
+      },
+      "product_bytes": {
+        "Day/2": 1151798,
+        "Source/4": 6213062
+      },
+      "ratio": 0.775,
+      "predicted_bytes": 18653542,
+      "predicted_seconds": 4.54,
+      "queries": [],
+      "rewrites": {}
+    },
+    "carra_validation": {
+      "input_bytes": 49957424,
+      "seconds": 11.009,
+      "peak_process_bytes": 1160855552,
+      "managed_bytes": 46055826,
+      "breakdown": {
+        "products": 15005827,
+        "continuation": 12260791,
+        "grid_and_buckets": 18759845,
+        "indexes": 29363
+      },
+      "product_bytes": {
+        "Day/2": 5115746,
+        "Source/4": 9890081
+      },
+      "ratio": 0.922,
+      "predicted_bytes": 46303797,
+      "predicted_seconds": 10.55,
+      "queries": [
+        {
+          "function": "get-data",
+          "time_unit": "Source",
+          "factor": 1,
+          "plan_ms": 88.87,
+          "execute_ms": 0.14,
+          "selections": {},
+          "partitions": 0,
+          "reads": {},
+          "outputs": 0
+        },
+        {
+          "function": "get-data",
+          "time_unit": "Source",
+          "factor": 4,
+          "plan_ms": 75.64,
+          "execute_ms": 60.73,
+          "selections": {
+            "Source/4": 16
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 512,
+            "whole_fields": 0
+          },
+          "outputs": 32
+        }
+      ],
+      "rewrites": {}
+    },
+    "era_month": {
+      "input_bytes": 52034586,
+      "seconds": 8.617,
+      "peak_process_bytes": 1866563584,
+      "managed_bytes": 30092107,
+      "breakdown": {
+        "products": 16055053,
+        "continuation": 5635870,
+        "grid_and_buckets": 8378342,
+        "indexes": 22842
+      },
+      "product_bytes": {
+        "Month/4": 48352,
+        "Month/1": 336845,
+        "Source/4": 13303180,
+        "Day/2": 2366676
+      },
+      "ratio": 0.578,
+      "predicted_bytes": 30457094,
+      "predicted_seconds": 8.63,
+      "queries": [
+        {
+          "function": "get-data",
+          "time_unit": "Day",
+          "factor": 1,
+          "plan_ms": 111.53,
+          "execute_ms": 83.16,
+          "selections": {
+            "Day/1": 1920
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 23040,
+            "whole_fields": 0
+          },
+          "outputs": 1920
+        },
+        {
+          "function": "timeseries",
+          "time_unit": "Day",
+          "factor": 1,
+          "plan_ms": 31.03,
+          "execute_ms": 81.03,
+          "selections": {
+            "Source/4": 120
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 46080,
+            "whole_fields": 0
+          },
+          "outputs": 30
+        },
+        {
+          "function": "heatmap",
+          "time_unit": "Day",
+          "factor": 1,
+          "plan_ms": 27.62,
+          "execute_ms": 36.31,
+          "selections": {
+            "Month/1": 64
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 460800,
+            "whole_fields": 2
+          },
+          "outputs": 64
+        },
+        {
+          "function": "find-time",
+          "time_unit": "Day",
+          "factor": 1,
+          "plan_ms": 30.22,
+          "execute_ms": 85.43,
+          "selections": {
+            "Source/4": 120
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 46080,
+            "whole_fields": 0
+          },
+          "outputs": 0
+        },
+        {
+          "function": "find-area",
+          "time_unit": "Day",
+          "factor": 1,
+          "plan_ms": 28.03,
+          "execute_ms": 34.54,
+          "selections": {
+            "Month/1": 64
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 460800,
+            "whole_fields": 2
+          },
+          "outputs": 0
+        },
+        {
+          "function": "get-data",
+          "time_unit": "Hour",
+          "factor": 1,
+          "plan_ms": 62.36,
+          "execute_ms": 0.09,
+          "selections": {},
+          "partitions": 0,
+          "reads": {},
+          "outputs": 0
+        },
+        {
+          "function": "get-data",
+          "time_unit": "Hour",
+          "factor": 4,
+          "plan_ms": 12.29,
+          "execute_ms": 58.99,
+          "selections": {
+            "Source/4": 96
+          },
+          "partitions": 1,
+          "reads": {
+            "slices": 2,
+            "decoded_field_bytes": 1536,
+            "whole_fields": 0
+          },
+          "outputs": 96
+        }
+      ],
+      "rewrites": {}
+    },
+    "era_global": {
+      "input_bytes": 54312192,
+      "seconds": 20.583,
+      "peak_process_bytes": 549289984,
+      "managed_bytes": 35916238,
+      "breakdown": {
+        "products": 20206663,
+        "continuation": 7204100,
+        "grid_and_buckets": 8378342,
+        "indexes": 127133
+      },
+      "product_bytes": {
+        "Source/4": 16478980,
+        "Day/2": 3727683
+      },
+      "ratio": 0.661,
+      "predicted_bytes": 37902760,
+      "predicted_seconds": 20.82,
+      "queries": [],
+      "rewrites": {}
+    }
+  },
+  "full_file_estimates": {
+    "era5_single_level": {
+      "input_bytes": 13258494859,
+      "cadence": "1H",
+      "observations": 8760,
+      "pending_observations": 0,
+      "grid_shape": [
+        721,
+        1440
+      ],
+      "tiles": 36,
+      "aggregation": "average",
+      "levels": [
+        {
+          "space": "coarsen-2",
+          "time": "day",
+          "labels": 365,
+          "files": 432,
+          "estimated_bytes": 1009103400
+        },
+        {
+          "space": "source",
+          "time": "month",
+          "labels": 12,
+          "files": 36,
+          "estimated_bytes": 131898240
+        },
+        {
+          "space": "coarsen-4",
+          "time": "month",
+          "labels": 12,
+          "files": 36,
+          "estimated_bytes": 9290160
+        },
+        {
+          "space": "source",
+          "time": "source",
+          "years": [
+            "current"
+          ],
+          "effective_years": [
+            2026
+          ],
+          "labels": 0,
+          "files": 0,
+          "estimated_bytes": 0
+        },
+        {
+          "space": "coarsen-4",
+          "time": "source",
+          "labels": 8760,
+          "files": 432,
+          "estimated_bytes": 6006376800
+        },
+        {
+          "space": "coarsen-2",
+          "time": "year",
+          "labels": 1,
+          "files": 36,
+          "estimated_bytes": 3809160
+        },
+        {
+          "space": "coarsen-4",
+          "time": "year",
+          "labels": 1,
+          "files": 36,
+          "estimated_bytes": 1764180
+        }
+      ],
+      "estimated_bytes": {
+        "products": 7162241940,
+        "continuation": 2515808160,
+        "grid_and_buckets": 8380084,
+        "indexes": 8970780
+      },
+      "estimated_added_bytes": 9695400964,
+      "total_with_input_bytes": 22953895823,
+      "estimated_seconds": 3559.35,
+      "scope": "One new variable/time range, local temperature calibration. Excludes overlap, combination, downloads and temporary files."
+    },
+    "carra_single_level": {
+      "input_bytes": 3452235609,
+      "cadence": "3H",
+      "observations": 2919,
+      "pending_observations": 7,
+      "grid_shape": [
+        989,
+        789
+      ],
+      "tiles": 8,
+      "aggregation": "average",
+      "levels": [
+        {
+          "space": "coarsen-2",
+          "time": "day",
+          "labels": 364,
+          "files": 96,
+          "estimated_bytes": 572248800
+        },
+        {
+          "space": "source",
+          "time": "month",
+          "labels": 11,
+          "files": 8,
+          "estimated_bytes": 68908248
+        },
+        {
+          "space": "coarsen-4",
+          "time": "month",
+          "labels": 11,
+          "files": 8,
+          "estimated_bytes": 4561152
+        },
+        {
+          "space": "source",
+          "time": "source",
+          "years": [
+            "current"
+          ],
+          "effective_years": [
+            2026
+          ],
+          "labels": 0,
+          "files": 0,
+          "estimated_bytes": 0
+        },
+        {
+          "space": "coarsen-4",
+          "time": "source",
+          "labels": 2919,
+          "files": 96,
+          "estimated_bytes": 1149556608
+        },
+        {
+          "space": "coarsen-2",
+          "time": "year",
+          "labels": 0,
+          "files": 0,
+          "estimated_bytes": 0
+        },
+        {
+          "space": "coarsen-4",
+          "time": "year",
+          "labels": 0,
+          "files": 0,
+          "estimated_bytes": 0
+        }
+      ],
+      "estimated_bytes": {
+        "products": 1795274808,
+        "continuation": 1550289399,
+        "grid_and_buckets": 18758453,
+        "indexes": 904496
+      },
+      "estimated_added_bytes": 3365227156,
+      "total_with_input_bytes": 6817462765,
+      "estimated_seconds": 980.85,
+      "scope": "One new variable/time range, local temperature calibration. Excludes overlap, combination, downloads and temporary files."
+    }
+  },
+  "comparison": {
+    "era5_single_level": {
+      "default": {
+        "seconds": [
+          2.749,
+          2.687,
+          2.754
+        ],
+        "managed_bytes": 13428810,
+        "median_seconds": 2.749
+      },
+      "retain_2025": {
+        "seconds": [
+          3.16,
+          3.161,
+          3.211
+        ],
+        "managed_bytes": 21486303,
+        "median_seconds": 3.161
+      }
+    },
+    "carra_single_level": {
+      "default": {
+        "seconds": [
+          2.151,
+          2.191,
+          2.178
+        ],
+        "managed_bytes": 23045162,
+        "median_seconds": 2.178
+      },
+      "retain_2025": {
+        "seconds": [
+          2.502,
+          2.478,
+          2.834
+        ],
+        "managed_bytes": 27415492,
+        "median_seconds": 2.502
+      }
+    }
+  }
+}

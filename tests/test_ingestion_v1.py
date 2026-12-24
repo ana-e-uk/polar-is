@@ -10,7 +10,7 @@ import xarray as xr
 from test_ingest_data import _settings, _write_jsonl
 
 from polaris.config import get_settings
-from storage.hierarchy import product_policy, spatial_coverage_percent, values_from_statistics
+from storage.hierarchy import default_levels, product_policy, spatial_coverage_percent, values_from_statistics
 from storage.ingest_data.combine_data import combine_data
 from storage.ingest_data.incremental import support_index
 from storage.ingest_data.ingest_data import (
@@ -131,6 +131,11 @@ def assert_same_store(left, right):
         {"levels": levels((1, "hour"))},
         {"levels": levels((2, "day"), (2, "day"))},
         {"levels": levels((1, "week"))},
+        {"levels": [dict(space="source", time="source", years=[])]},
+        {"levels": [dict(space="source", time="source", years=[2025.5])]},
+        {"levels": [dict(space="source", time="source", years=["previous"])]},
+        {"levels": [dict(space="coarsen-4", time="source", years=["current"])]},
+        {"levels": [dict(space="coarsen-4", time="day", years=[2024])]},
         {"aggregation": "mean"},
         {"aggregation": None},
     ],
@@ -139,6 +144,37 @@ def test_reject_invalid_policy(change, tmp_path):
     record = dict(aggregation="average", levels=levels((1, "day")))
     with pytest.raises(ValueError):
         product_policy({**record, **change}, "3H", settings_for(tmp_path))
+
+
+def test_default_retention_applies_per_year_across_batches(tmp_path, monkeypatch):
+    s = settings_for(tmp_path)
+    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2024)
+    dates = pd.date_range("2023-12-31", periods=48, freq="h")
+    batch(s, tmp_path / "both", dates, 1, default_levels())
+    saved = _read_jsonl(s.datasets_catalog)[0]["variables"]["temp"]["levels"]
+    assert [r["years"] for r in saved if "years" in r] == [["current"]]
+    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    batch(s, tmp_path / "recent", pd.date_range("2026-12-31", periods=48, freq="h"),
+          2, saved)
+    # A late delivery for 2024 must not publish another native partition.
+    batch(s, tmp_path / "late", pd.date_range("2024-02-01", periods=24, freq="h"), 2, saved)
+    rows = list(products(s).values())
+    def years(unit, factor):
+        return {r["time_start"][:4] for r in rows
+                if (r["temporal_resolution"], r["coarseness_factor"]) == (unit, factor)}
+    assert years("Source", 1) == {"2024", "2026"}
+    assert not any(r["time_start"].startswith("2024-02") and r["coarseness_factor"] == 1
+                   for r in rows)
+    assert years("Source", 4) == years("Day", 2) == {"2023", "2024", "2026", "2027"}
+    assert not years("Day", 1)
+    assert not years("Month", 1) and not years("Year", 4)
+    # An explicitly unrestricted native policy must still work for historical data.
+    batch(s, tmp_path / "explicit", dates[:24], 3, levels((1, "source")))
+    native = [r for r in products(s).values() if r["temporal_resolution"] == "Source"
+              and r["coarseness_factor"] == 1]
+    assert {r["time_start"][:4] for r in native} == {"2023", "2024", "2026"}
+    saved = _read_jsonl(s.datasets_catalog)[0]["variables"]["temp"]["levels"]
+    assert [r for r in saved if r["time"] == r["space"] == "source"] == levels((1, "source"))
 
 
 @pytest.mark.parametrize("variable", ["v", "p"])
@@ -507,15 +543,15 @@ def test_replay_adds_hour_without_double_counting_or_claiming_undownloaded_hours
     batch(settings, tmp_path / "daily", dates, 2, daily, variable="p")
     batch(settings, tmp_path / "hour", dates[:12], 2, hourly, variable="p")
     rows = {r["temporal_resolution"]: r for r in products(settings).values()}
-    assert set(rows) == {"Hour", "Day"}
-    assert read_product(settings, rows["Hour"]).sizes["timestamp"] == 12
+    assert set(rows) == {"Source", "Day"}
+    assert read_product(settings, rows["Source"]).sizes["timestamp"] == 12
     assert read_product(settings, rows["Day"]).polaris_sum[:, 0, 0].values.tolist() == [48, 48]
     policy = _read_jsonl(settings.datasets_catalog)[0]["variables"]["rain"]
-    assert policy["levels"] == daily + hourly
-    assert _read_jsonl(support_index(settings))[0]["levels"] == daily + hourly
+    assert policy["levels"] == daily + levels((1, "source"))
+    assert _read_jsonl(support_index(settings))[0]["levels"] == daily + levels((1, "source"))
     batch(settings, tmp_path / "rest", dates[10:], 2, daily, variable="p")
     assert batch(settings, tmp_path / "again", dates, 2, daily, variable="p")["new_partitions"] == 0
-    assert read_product(settings, rows["Hour"]).sizes["timestamp"] == 48
+    assert read_product(settings, rows["Source"]).sizes["timestamp"] == 48
     assert read_product(settings, rows["Day"]).polaris_count.max() == 24
 
 

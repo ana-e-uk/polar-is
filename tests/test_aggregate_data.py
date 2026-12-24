@@ -2,6 +2,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 from storage.hierarchy import complete_period_labels, reduce_statistics, samples
@@ -50,6 +51,19 @@ def test_product_chunks_bound_spatial_reads():
 
     assert chunks == (2, 128, 256)
     assert np.prod(chunks) * data["value"].dtype.itemsize <= 256 * 1024
+
+
+@pytest.mark.filterwarnings("error:All-NaN slice encountered")
+def test_extrema_skip_empty_dask_chunks_and_restore_empty_cells():
+    values = _time_dataset().value
+    values[:] = np.nan
+    values[0, 0, 0], values[-1, 1, 0] = 12, -3
+    stats = samples(values.chunk({"timestamp": 4, "y": 1, "x": 1}))
+    daily = reduce_statistics(stats, frequency="1D")
+    output = reduce_statistics(daily, factor=2).compute()
+    np.testing.assert_equal(output.polaris_min.values, [[[-3, np.nan], [np.nan, np.nan]]])
+    np.testing.assert_equal(output.polaris_max.values, [[[12, np.nan], [np.nan, np.nan]]])
+    np.testing.assert_equal(output.polaris_count.values, [[[2, 0], [0, 0]]])
 
 
 def test_source_count_uses_maximum_contributors_when_aggregating():

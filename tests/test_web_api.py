@@ -9,6 +9,7 @@ import pytest
 import xarray as xr
 
 from api.interface.app import (
+    _catalog,
     _grid_mapping,
     api_settings,
     app,
@@ -152,6 +153,17 @@ def _query():
         "aggregation_method": "mean",
         "additional_parameters": {},
     }
+
+
+def test_catalog_uses_source_cadence_for_query_options(tmp_path):
+    settings = _settings(tmp_path)
+    sampling = {"15MIN": ["Hour", "Day", "Month", "Year", "Source"],
+                "1H": ["Hour", "Day", "Month", "Year", "Source"],
+                "2H": ["Day", "Month", "Year", "Source"],
+                "1W": ["Month", "Year", "Source"]}
+    definitions = {name: dict(temporal_sampling=[name]) for name in sampling}
+    catalog = _catalog(replace(settings, name_docs={"example": definitions}))
+    assert {row["name"]: row["time_units"] for row in catalog["repositories"][0]["datasets"]} == sampling
 
 
 def test_catalog_and_timeseries_query_boundary(tmp_path):

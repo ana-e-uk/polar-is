@@ -13,8 +13,11 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from storage.hierarchy import FREQUENCIES, RESOLUTIONS
+from storage.hierarchy import FIXED_STEPS, FREQUENCIES, ORDER, RESOLUTIONS, expected_samples
 from storage.query_data.query_data import BoundingBox, BlockGroupCoverage
+
+
+samples_per_period = lru_cache(maxsize=2048)(expected_samples)
 
 
 def _coarsen_coordinate(
@@ -88,9 +91,6 @@ def _load_grid(path: Path) -> xr.Dataset:
     return _cached_grid(str(path), path.stat().st_mtime_ns)
 
 
-ORDER = tuple(FREQUENCIES)
-
-
 @lru_cache(maxsize=8192)
 def period(t, cadence):
     """Locate the calendar interval containing a native timestamp."""
@@ -152,6 +152,7 @@ class Layout:
     native: str
     factor: int
     native_area: np.ndarray
+    anchor: pd.Timestamp
 
 
 @contextmanager
@@ -191,6 +192,7 @@ class TilePlanner:
         self.phase = pd.Timedelta(seconds=next(
             (r["phase_seconds"] for r in support if r["series_id"] in ids), 0
         ))
+        self.anchor = pd.Timestamp("1970-01-01") + self.phase
         self.levels = defaultdict(list)
         self.by_month = defaultdict(list)
         self.runs = {}
@@ -198,10 +200,10 @@ class TilePlanner:
         self.partial_inputs = set()
         self.children = {}
         self.ny, self.nx = grid.sizes["y"], grid.sizes["x"]
-        # Prefer the explicitly requested label if Source and Hour are aliases.
+        # Both names for a native cadence use the same product before support data.
         for i, row in sorted(enumerate(self.rows),
                              key=lambda item: (bool(item[1].get("support")),
-                                               item[1]["temporal_resolution"] != query.time_unit)):
+                                               item[1]["temporal_resolution"] != "Source")):
             key = row["coarseness_factor"], row["cadence"]
             self.levels[key].append(i)
             runs = row.get("time_ranges") or [(row["time_start"], row["time_end"])]
@@ -217,8 +219,8 @@ class TilePlanner:
         key = start, stop, cadence
         if key not in self.children:
             first = period(start, cadence)
-            if cadence == self.native and cadence in ("1H", "3H", "1D") and (
-                self.q.time_unit == "Source" or cadence != "1D"
+            if cadence == self.native and cadence in FIXED_STEPS and (
+                self.q.time_unit == "Source" or cadence not in RESOLUTIONS.values()
             ):
                 first += self.phase
             labels = pd.date_range(first, stop, freq=FREQUENCIES[cadence], inclusive="left")
@@ -258,8 +260,8 @@ class TilePlanner:
             # A daily provider may label an observation at noon while its
             # calendar peer uses midnight. Read the actual label of this file.
             stamp = t
-            if cadence == self.native == "1D" and self.phase:
-                stamp = t.normalize()
+            if cadence == self.native and cadence in ("1D", "1H") and self.phase:
+                stamp = period(t, cadence)
                 if row["temporal_resolution"] == "Source":
                     stamp += self.phase
             if not any(a <= stamp <= b for a, b in self.runs[i]):
@@ -308,6 +310,11 @@ class TilePlanner:
             start = stop
         return tuple(inputs)
 
+    def child_cadence(self, cadence):
+        """Descend through calendar units only as far as the provider cadence."""
+        child = {"1YS": "1MS", "1MS": "1D", "1D": "1H"}.get(cadence, self.native)
+        return max(child, self.native, key=ORDER.index)
+
     def finer(self, f, cadence):
         return [(g, c) for g, c in self.levels if f % g == 0
                 and ORDER.index(c) <= ORDER.index(cadence) and (g, c) != (f, cadence)]
@@ -332,7 +339,7 @@ class TilePlanner:
                 yield a, b, t, step, cadence
 
         def split_time():
-            child = {"1YS": "1MS", "1MS": "1D"}.get(cadence, self.native)
+            child = self.child_cadence(cadence)
             for label in self.labels(t, end(t, cadence), child):
                 yield y, x, label, f, child
 
@@ -368,7 +375,7 @@ class TilePlanner:
         finer = [(g, c) for g, c in self.finer(f, cadence)
                  if any(map(intersects, self.levels[g, c]))]
         if cadence in ("1YS", "1MS") and finer and all(c != cadence for _, c in finer):
-            child = "1MS" if cadence == "1YS" else "1D"
+            child = self.child_cadence(cadence)
             parts = ((y, x, label, f, child) for label in self.labels(t, stop, child))
         elif any(g < f for g, _ in finer):
             step = max(g for g, _ in finer if g < f)
@@ -467,7 +474,8 @@ class TilePlanner:
                     count = min(self.factor, self.ny-y) * min(self.factor, self.nx-x)
                     ratio = count / cell.expected
                     if cadence != self.target:
-                        ratio *= (end(t, self.target)-t) / (end(label, cadence)-label)
+                        ratio *= (samples_per_period(t, self.native, self.target, self.anchor)
+                                  / samples_per_period(label, self.native, cadence, self.anchor))
                 return Selection(target, (cell,), estimate=ratio)
         return None
 
@@ -502,7 +510,8 @@ class TilePlanner:
                 if sel.size == 1 and sel.estimate is None:
                     guards[sel.target] = self.parent(sel.target, guard=True)
         return Layout(grid, times, positions, selections, missing, gaps, self.partial_inputs,
-                      guards, self.target, self.native, self.factor, self.grid.cell_area.values)
+                      guards, self.target, self.native, self.factor, self.grid.cell_area.values,
+                      self.anchor)
 
 
 def refine_group(q, group, settings, approximate):

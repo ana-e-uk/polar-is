@@ -6,7 +6,6 @@ Output:
 - consolidated NetCDFs with standardized units, coordinates, dimensions, variable names, and grid topology. 
 - ``standardized_metadata.jsonl`` containing one record per input record
 """
-import pandas as pd
 import numpy as np
 import xarray as xr
 import json
@@ -19,6 +18,7 @@ from typing import Any
 
 from polaris.config import get_settings
 from storage.grid_topology import add_grid_topology
+from storage.hierarchy import utc_index
 from storage.ingest_data.downloaded_manifest import (
     consume_downloaded_records,
     downloaded_manifest_lock,
@@ -259,10 +259,7 @@ def inspect_grid(ds: xr.Dataset) -> tuple[xr.Dataset, dict]:
 
     ds = ds.rename_vars(coordinate_rename)
 
-    grid_info = {"grid_type": grid_type}
-    
-
-    return ds, grid_info
+    return ds, {"grid_type": grid_type}
 
 def validate_lat_lon(ds):
     ds = ds.assign_coords(
@@ -393,11 +390,35 @@ def remove_singleton_source_coordinates(ds: xr.Dataset) -> xr.Dataset:
         if isinstance(value, np.generic):
             value = value.item()
         result.attrs[f"polaris_source_coordinate_{name}"] = value
-        if coordinate.dims and all(result.sizes[dim] == 1 for dim in coordinate.dims):
-            result = result.squeeze(coordinate.dims, drop=True)
-        elif name in result.coords:
-            result = result.drop_vars(name)
-    return result
+        result = result.drop_vars(name)
+    # An auxiliary coordinate may use the only timestamp of a correction.
+    # Remove only singleton provider axes, including those without coordinates.
+    extra = [d for d, n in result.sizes.items() if n == 1 and d not in retained]
+    return result.squeeze(extra, drop=True)
+
+
+def prepare_source(source, *, record=None, variable=None, settings=None):
+    """Normalize the same axes, singleton dimensions and grid for inspection and ingestion."""
+    data, info = inspect_grid(source)
+    labels = data.timestamp.to_index()
+    if isinstance(labels, xr.CFTimeIndex) or getattr(labels, "tz", None) is not None:
+        data = data.assign_coords(timestamp=utc_index(labels))
+    kind = info["grid_type"]
+    if kind == "rectilinear":
+        data = sort_lat_lon(data)
+    elif kind == "curvilinear":
+        data = validate_lat_lon(data)
+    data = remove_singleton_source_coordinates(data)
+    if record is not None:
+        data, variable = get_standard_var_name(data, record, settings=settings)
+    fields = [v for v in data.data_vars if set(data[v].dims) == {"timestamp", "y", "x"}]
+    if variable is None and len(fields) == 1:
+        variable = fields[0]
+    if variable not in fields:
+        raise ValueError(f"Select one time/y/x variable from {fields}")
+    data, kind = add_grid_topology(data, variable, kind)
+    return data, variable, kind
+
 
 def read_metadata(path: Path) -> list[dict[str, Any]]:
     """Read all metadata records."""
@@ -432,30 +453,7 @@ def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
         # Read in all files in list
         with open_files(file_paths, variable=record["variable"]) as data:
 
-            # Determine grid type, standardize coord names
-            data, grid_info = inspect_grid(data)
-
-            # Sort longitude/latitude values
-            if grid_info["grid_type"] == "rectilinear":
-                data = sort_lat_lon(data)
-            elif grid_info["grid_type"] == "curvilinear":
-                data = validate_lat_lon(data)
-
-            # Standardize variable name
-            data, standard_var_name = get_standard_var_name(
-                ds=data,
-                record=record,
-                settings=settings,
-            )
-
-            # Attach reusable grid geometry after rectilinear sorting.
-            data, grid_info["grid_type"] = add_grid_topology(
-                data,
-                standard_var_name,
-                grid_info["grid_type"],
-            )
-            data = remove_singleton_source_coordinates(data)
-
+            data, standard_var_name, grid_type = prepare_source(data, record=record, settings=settings)
             # Save info of new file
             output_path = unique_output_path(directory=tmp_dir, unique_type="time")
             data.to_netcdf(output_path)
@@ -463,7 +461,7 @@ def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
         standardized_record = {
             **record,
             "file_path": str(output_path),
-            "grid_type": grid_info["grid_type"],
+            "grid_type": grid_type,
         }
         standardized_record.pop("file_paths")
         standardized_record["variable"] = standard_var_name

@@ -45,20 +45,20 @@ def test_coarse_before_match_whole_cells_and_boundary_refinement(tmp_path):
     field = np.arange(216.).reshape(24, 3, 3)
     batch(settings, tmp_path / "source", DATES, field, ALL)
     q = query()
-    assert selected(plan_query(q, settings)) == {("Hour", 4)}
+    assert selected(plan_query(q, settings)) == {("Source", 4)}
     group = execute_query(q, settings).groups[0]
     assert len(group.source.partition_ids) == 1
     weights = np.broadcast_to(np.cos(np.deg2rad([0, 30, 60]))[:, None], (3, 3))
     np.testing.assert_allclose(group.data.temp, np.average(field, axis=(1, 2), weights=weights))
     q = query(region=dict(west=10.5, east=12.5, south=-1, north=61))
-    assert selected(plan_query(q, settings)) == {("Hour", 1), ("Hour", 2)}
+    assert selected(plan_query(q, settings)) == {("Source", 1), ("Source", 2)}
     np.testing.assert_allclose(execute_query(q, settings).groups[0].data.temp,
                                np.average(field[:, :, 1:], axis=(1, 2), weights=weights[:, 1:]))
     q = query(function="heatmap")
     assert selected(plan_query(q, settings)) == {("Day", 1)}
     np.testing.assert_allclose(execute_query(q, settings).groups[0].data.temp, field.mean(0))
     q["time_end"] = "2020-01-01T02"
-    assert selected(plan_query(q, settings)) == {("Hour", 1)}
+    assert selected(plan_query(q, settings)) == {("Source", 1)}
     np.testing.assert_allclose(execute_query(q, settings).groups[0].data.temp, field[:3].mean(0))
 
 
@@ -105,7 +105,7 @@ def test_mosaic_across_buckets_and_mixed_levels(tmp_path):
     q = query(variable="rain", region=dict(west=56, east=63, south=0, north=3),
               time_unit="Day", function="get-data")
     plan = plan_query(q, settings)
-    assert selected(plan) == {("Hour", 1), ("Day", 1)}
+    assert selected(plan) == {("Source", 1), ("Day", 1)}
     out = execute_query(q, settings).groups[0]
     assert not out.miss_set
     np.testing.assert_allclose(out.data.rain[0], np.arange(96.).reshape(8, 12)[:4, :8] * 24)
@@ -160,7 +160,7 @@ def test_independent_parent_extrema_do_not_hide_a_finer_match(tmp_path):
     batch(settings, tmp_path / "a", DATES, 3, ALL)
     batch(settings, tmp_path / "update", DATES[:1], 25, levels((1, "hour")))
     q = query(function="find-area", time_end="2020-01-01T00", predicate="gt", filter_value=20)
-    assert selected(plan_query(q, settings)) == {("Hour", 1)}
+    assert selected(plan_query(q, settings)) == {("Source", 1)}
     np.testing.assert_allclose(execute_query(q, settings).groups[0].data.temp, [25] * 9)
 
 
@@ -219,7 +219,7 @@ def test_stale_products_never_supply_values_or_bounds(tmp_path):
 
 
 @pytest.mark.parametrize("function,unit,factor", [
-    ("find-time", "Hour", 4), ("find-area", "Day", 1),
+    ("find-time", "Source", 4), ("find-area", "Day", 1),
 ])
 def test_filtered_queries_also_use_correct_coarser_product_first(tmp_path, function, unit, factor):
     settings = settings_for_access(tmp_path)
@@ -237,7 +237,7 @@ def test_mixed_reducers_keep_the_requested_cells_for_noncommuting_operations(tmp
     batch(settings, tmp_path / "b", DATES, 2, ALL + levels((2, "day")), variable="p")
     for variable, unit, method, expected in [("rain", "Day", "mean", 48), ("temp", "Hour", "sum", 18)]:
         q = query(variable=variable, time_unit=unit, aggregation_method=method)
-        assert selected(plan_query(q, settings)) == {(unit, 1)}
+        assert selected(plan_query(q, settings)) == {("Source" if unit == "Hour" else unit, 1)}
         np.testing.assert_allclose(execute_query(q, settings).groups[0].data[variable], expected)
 
 
@@ -259,7 +259,7 @@ def test_native_counts_and_fixed_area_can_recover_collapsed_outputs(tmp_path, va
     np.testing.assert_allclose(execute_query(q, settings).groups[0].data[name], expected)
     if method == "mean":
         q["function"] = "timeseries"
-        assert selected(plan_query(q, settings)) == {("Hour", 4)}
+        assert selected(plan_query(q, settings)) == {("Source", 4)}
         np.testing.assert_allclose(execute_query(q, settings).groups[0].data[name],
                                    np.nanmean(field, axis=(1, 2)))
 
@@ -281,13 +281,13 @@ def test_resample_only_the_axis_that_needs_it(tmp_path):
     settings = settings_for_access(tmp_path)
     batch(settings, tmp_path / "a", DATES, 2, levels((1, "hour"), (2, "hour")))
     q = query(time_unit="Day", function="get-data", coarseness_factor=2)
-    assert selected(plan_query(q, settings)) == {("Hour", 2)}
+    assert selected(plan_query(q, settings)) == {("Source", 2)}
     np.testing.assert_allclose(execute_query(q, settings).groups[0].data.temp, 2)
 
 
 @pytest.mark.parametrize("function,level,window", [
     ("heatmap", (1, "day"), (0, 0, 1, 1)),
-    ("timeseries", (2, "hour"), (0, 0, 2, 2)),
+    ("timeseries", (2, "source"), (0, 0, 2, 2)),
 ])
 def test_local_replay_preserves_other_coarse_answers(tmp_path, function, level, window):
     from polaris.services.acquisition import plan_download
@@ -641,3 +641,91 @@ def test_hourly_lookup_crosses_file_and_year_boundaries(tmp_path):
     group = execute_query(q, settings).groups[0]
     assert not group.miss_set
     np.testing.assert_allclose(group.data.temp, [22, 23, 24, 25])
+
+
+def test_native_aliases_preserve_spatial_factors_and_historical_corrections(tmp_path, monkeypatch):
+    """Rollover updates only previously acquired native cells without touching their parents."""
+    from storage.hierarchy import default_levels
+
+    settings = settings_for_access(tmp_path)
+    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2020)
+    batch(settings, tmp_path / "old", DATES[:2], 4, default_levels() + levels((4, "hour")))
+    assert selected(plan_query(query(function="get-data"), settings)) == {("Source", 1)}
+    assert selected(plan_query(query(), settings)) == {("Source", 4)}
+    assert len(products(settings)) == 2
+    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2021)
+    batch(settings, tmp_path / "update", DATES, 9, default_levels())
+    for unit in ("Source", "Hour"):
+        q = query(function="get-data", time_unit=unit)
+        result = execute_query(q, settings).groups[0]
+        # Pending observations are now complete. Only the two original raw labels remain.
+        assert len(result.miss_set) == 22 * 9
+        np.testing.assert_equal(result.data.temp.values[:2], 9)
+        assert np.isnan(result.data.temp.values[2:]).all()
+        coarse = execute_query(dict(q, coarseness_factor=4), settings).groups[0]
+        np.testing.assert_allclose(coarse.data.temp.values[:2], 4)
+        np.testing.assert_allclose(coarse.data.temp.values[2:], 9)
+    batch(settings, tmp_path / "explicit", DATES, 12, levels((1, "hour")))
+    for unit in ("Source", "Hour"):
+        result = execute_query(query(function="get-data", time_unit=unit), settings).groups[0]
+        assert not result.miss_set
+        np.testing.assert_allclose(result.data.temp, 12)
+    assert sum(r["cadence"] == "1H" and r["coarseness_factor"] == 1
+               for r in products(settings).values()) == 1
+
+
+@pytest.mark.parametrize("variable,field,multiplier", [("v", "temp", 1), ("p", "rain", 2)])
+def test_half_hourly_inputs_complete_hours_across_batches(tmp_path, variable, field, multiplier):
+    settings = settings_for_access(tmp_path)
+    dates = pd.date_range("2020-01-01T00:15", periods=48, freq="30min")
+    values = np.arange(1, 49)[:, None, None]
+    policy = levels((1, "hour"), (2, "day"))
+    for name, span in [("partial", slice(1)), ("rest", slice(1, None))]:
+        batch(settings, tmp_path / name, dates[span], values[span], policy,
+              variable=variable, cadence="30MIN")
+        if name == "partial":
+            assert not products(settings)
+    assert {r["temporal_resolution"] for r in products(settings).values()} == {"Hour", "Day"}
+    q = query(variable=field, function="get-data")
+    result = execute_query(q, settings).groups[0]
+    assert not result.miss_set
+    np.testing.assert_allclose(result.data[field][:, 0, 0], (np.arange(24)*2 + 1.5) * multiplier)
+    daily = execute_query(dict(q, time_unit="Day"), settings).groups[0]
+    np.testing.assert_allclose(daily.data[field], 24.5 if field == "temp" else 1176)
+
+
+@pytest.mark.parametrize("cadence,freq,n", [("2H", "2h", 12), ("1W", "7D", 5)])
+def test_coarser_sources_store_only_possible_rollups(tmp_path, cadence, freq, n):
+    from storage.hierarchy import default_levels
+
+    settings = settings_for_access(tmp_path)
+    dates = pd.date_range("2020-01-01", periods=n, freq=freq)
+    batch(settings, tmp_path / "input", dates, np.arange(n)[:, None, None],
+          default_levels(cadence), cadence=cadence)
+    rows = products(settings).values()
+    unit = "Day" if cadence == "2H" else "Month"
+    assert {r["temporal_resolution"] for r in rows} == {"Source", unit}
+    q = query(function="get-data", time_unit=unit, coarseness_factor=2 if unit == "Day" else 1)
+    result = execute_query(q, settings).groups[0]
+    assert not result.miss_set
+    np.testing.assert_allclose(result.data.temp, (n-1)/2)
+    q.update(time_unit="Source", time_end=str(dates[-1].date()), coarseness_factor=4)
+    native = execute_query(q, settings).groups[0]
+    assert not native.miss_set
+    np.testing.assert_array_equal(native.data.timestamp, dates)
+    np.testing.assert_allclose(native.data.temp.values.ravel(), np.arange(n))
+
+
+def test_weekly_support_preserves_provider_phase_and_calendar_membership(tmp_path):
+    settings = settings_for_access(tmp_path)
+    dates = pd.date_range("2020-01-01T12:00", periods=9, freq="7D")
+    batch(settings, tmp_path / "weekly", dates, np.arange(9)[:, None, None],
+          levels((1, "month")), cadence="1W")
+    q = query(function="get-data", time_end="2020-02", time_unit="Source")
+    native = execute_query(q, settings).groups[0]
+    assert not native.miss_set
+    np.testing.assert_array_equal(native.data.timestamp, dates)
+    np.testing.assert_allclose(native.data.temp[:, 0, 0], np.arange(9))
+    months = execute_query(dict(q, time_unit="Month"), settings).groups[0]
+    assert not months.miss_set
+    np.testing.assert_allclose(months.data.temp[:, 0, 0], [2, 6.5])

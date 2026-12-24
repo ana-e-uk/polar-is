@@ -24,11 +24,12 @@ def store_snapshot(settings, *, writing=False):
 
 
 @contextmanager
-def staged_store(settings):
+def staged_store(settings, *, publish=True):
     """All store writers replace files, never edit them in place.
 
     Hard links keep the working set independent of existing product sizes.
-    Publish the product index last. Restore replaced files on an I/O error.
+    Discard preview stages. Otherwise publish the product index last and
+    restore replaced files on an I/O error.
     """
     root = settings.products_dir.parent
     root.mkdir(parents=True, exist_ok=True)
@@ -71,6 +72,8 @@ def staged_store(settings):
                 (stage / key).parent.mkdir(parents=True, exist_ok=True)
                 os.link(source, stage / key)
         yield staged
+        if not publish:
+            return
 
         budget = storage_budget(staged)
         if budget.current_data_bytes > budget.storage_limit_bytes:

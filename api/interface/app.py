@@ -26,6 +26,7 @@ from polaris.services.cleanup import cleanup_stale_outputs
 from polaris.services.result_serializer import (
     grid_mapping as _grid_mapping,
 )
+from storage.hierarchy import calendar_units
 from storage.ingest_data.publication import store_snapshot
 from storage.query_data.layout import _load_grid
 from storage.query_data.query_data import TIME_UNITS, _read_jsonl, available_combined_variants
@@ -263,6 +264,8 @@ def _catalog(settings: Settings) -> dict[str, Any]:
     for repository_name, dataset_definitions in settings.name_docs.items():
         datasets = []
         for dataset_name, definition in dataset_definitions.items():
+            sampling = definition.get("temporal_sampling", [])
+            units = (*calendar_units(sampling[0], include_native=True), "Source") if sampling else TIME_UNITS
             datasets.append(
                 {
                     "name": dataset_name,
@@ -271,7 +274,8 @@ def _catalog(settings: Settings) -> dict[str, Any]:
                     "additional_parameters": definition.get(
                         "additional_parameters", {}
                     ),
-                    "temporal_sampling": definition.get("temporal_sampling", []),
+                    "temporal_sampling": sampling,
+                    "time_units": list(units),
                     "grid": definition.get("grid"),
                     "available_products": [
                         {

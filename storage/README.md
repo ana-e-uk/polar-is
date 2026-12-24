@@ -13,8 +13,121 @@
 
 ## Ingest data
 
+### Estimate time and storage before ingestion
+
+Run from the project root. This reads coordinates and file metadata without loading
+the observation field, contacting a provider or writing to the store.
+
+```bash
+.venv/bin/python -m storage.ingest_data.estimate --grid era5 --file ~/Downloads/2m_temperature_2025.nc
+.venv/bin/python -m storage.ingest_data.estimate --grid carra-east --file ~/Downloads/2m_temperature_carra_2025_east.nc
+```
+
+For a prospective full-grid file, give its compressed size in bytes, the first
+UTC timestamp and the number of consecutive timestamps. For example, estimate
+one week of hourly ERA5 with a previously registered grid.
+
+```bash
+.venv/bin/python -m storage.ingest_data.estimate --grid era5 --bytes 250000000 --start 2025-01-01 --samples 168 --reuse-grid
+```
+
+- An ERA5 or CARRA policy selects its canonical grid automatically. Without
+  a dataset policy, use `--grid era5` for the global quarter-degree grid,
+  including regional crops, or `carra-east` and `carra-west` for the respective
+  regional grids. A conflicting grid override fails validation. The default
+  cadences are 1H for ERA5 and 3H for CARRA. For another complete grid use
+  `--file` with `--cadence`. Supported cadences include `15MIN`, `30MIN`, `1H`,
+  `2H`, `3H`, `6H`, `12H`, `1D`, `1W`, `1MS` and `1YS`. Use `--variable t2m`
+  to select a field in a multi-variable NetCDF.
+- Supply `--policy path/to/one-record.json` to use the aggregation and levels
+  from one management record. The quick estimate assumes average temperature
+  and the default levels below when no policy is supplied.
+- `estimated_seconds` covers local ingestion. `estimated_added_bytes` counts
+  products, continuation files, shared geometry and indexes. The separate
+  `total_with_input_bytes` also includes one copy of the original input.
+  Use `--reuse-grid` when the canonical grid and buckets are already present.
+  The `levels` array shows each level's predicted size and calendar eligibility.
+  For a year-restricted level, `years` is the saved rule and `effective_years`
+  lists the UTC years it covers for this run. Historical files contribute zero
+  labels, files and bytes to the default native factor-1 product. Their input
+  processing, coarser products and daily continuation files still count.
+- The calculation assumes new coverage in fresh partitions. Sizes and times
+  are approximate, especially for different hardware, compression, variables
+  or sparse crops. File size alone cannot tell how many observations an archive
+  contains. File mode sees gaps, while prospective mode assumes a continuous
+  time series. The estimate excludes rewrites, cross-dataset combination,
+  network time, temporary space and cached query outputs. It does not change
+  storage or download limits.
+
+See the [offline integration report](../tests/integration/REPORT.md) for the
+measurements, calibration assumptions and reproduction commands.
+
+### Measure an incremental rewrite
+
+For one local file, preview the actual change to an existing store. Use a single
+local management record with the repository, dataset, variable, parameters,
+spatial resolution, cadence and aggregation. Leave out `remote` and `file_paths`.
+
+```bash
+.venv/bin/python -m storage.ingest_data.estimate --preview --file ./continuation.nc --policy ./one-record.json
+```
+
+This runs source ingestion against temporary copies of the live indexes and
+partitions. Hard links share unchanged files. Polaris writes replacements to
+the temporary store, measures the change, then discards it. It preserves the
+input file, queued downloads and published store. The preview needs temporary
+disk space and can take about as long as ingestion. It excludes the subsequent
+combination run. Use the quick estimate above for planning without reading the
+observations.
+
+Both preview and actual ingestion report `managed_bytes_before`,
+`managed_bytes_after` and signed `storage_delta_bytes`. Actual ingestion
+includes the automatic combination pass. A partition growing from 10 MB to
+12 MB adds 2 MB to managed storage. Replaying identical data can add zero
+bytes. The compressed size can also shrink.
+
+### Configure ingestion
+
 Create `data_to_manage.json` with one record per source variable. A single object,
 a list or an object containing a `records` list is accepted.
+
+Omit `levels` to use these defaults for a managed variable. Set `aggregation`
+explicitly. An explicit list selects the desired levels instead. Previously
+registered levels persist until an approved removal.
+
+| Time resolution | Spatial factors | Applicable observation years |
+|---|---|---|
+| Source cadence | 1 | Current UTC calendar year |
+| Source cadence | 4 | All |
+| Hourly | 2 | All |
+| Daily | 2 | All |
+| Monthly | 1, 4 | All |
+| Yearly | 2, 4 | All |
+
+Only calendar intervals strictly longer than the source interval are generated
+by default. A 30-minute source gets hourly products. An hourly or two-hourly
+source starts with daily rollups. A weekly source starts with monthly rollups.
+An explicit request for a finer cadence than the source fails validation.
+An equal cadence maps to `source` **at the specified spatial factor**.
+For hourly ERA5, `hour` and `source` at factor 4 share one product. Neither
+provides factor-1 pixels for a native grid query.
+
+Polaris saves the native level as `{"space":"source","time":"source","years":["current"]}`.
+Ingestion and estimation each read the UTC year once per run and compare it
+with the timestamps in the file. For example, a December 2025 to January 2026
+file ingested in 2026 produces native factor-1 data only for January. Both
+months contribute to the other levels. Incomplete days can keep pending
+samples for continuation.
+
+The rule advances on January 1 without a restart. Previously written products
+stay in storage until an approved removal. A historical replay can correct
+previously retained native cells. Extending native coverage needs an eligible
+year. To retain an additional year, use `"years":["current",2025]`.
+Approving a native factor-1 download extends a restricted policy to all years
+in the query. Only gaps are requested, subject to provider file boundaries.
+Omitting `years` on an explicit native level retains all supplied years.
+
+The following example chooses three specific precipitation levels.
 
 ```json
 {
@@ -70,7 +183,7 @@ To request data remotely: add `remote` object to a policy record `"remote": {"st
 
 * Spatial `source` means factor 1. Other factors use `coarsen-N` from the configured supported factors.
 * Temporal `source` preserves the native timestamps. Hour, day, month and year are calendar levels generated if they are coarser than the native cadence.
-* A **day** groups UTC timestamp labels from 00:00 inclusive to the next 00:00 exclusive. Month and year boundaries follow the same convention.
+* A **day** groups UTC timestamp labels from 00:00 inclusive to the next 00:00 exclusive. Month and year boundaries follow the same convention. Polaris reads Gregorian provider timestamps as UTC and converts explicit offsets before assigning labels to periods or retention years. The timestamp determines membership even for accumulated fields. Weekly observations keep their weekday and time, so a complete month can contain four or five labels.
 * `average` uses equal weights across time and canonical cell areas across space. `accumulated` sums valid observations across both dimensions. All-missing support yields a missing result.
 * Adding to data in storage must match the variant, units, cadence, timestamp phase and canonical grid.
 * Variables share a full grid per dataset domain. An ERA5 crop uses global quarter-degree indices. CARRA uses the full east or west regional grid. For other local crops supply the same full `grid_template` in every manifest record. Projected crops also need native `grid_y_start` and `grid_x_start`.
@@ -78,7 +191,7 @@ To request data remotely: add `remote` object to a policy record `"remote": {"st
 * A download can replace observations at its own resolution. Complete coarser cells stay unchanged. A new coarse estimate records the fraction of native positions acquired. Once complete inputs cover that cell, Polaris replaces the partial estimate. Intermediate partial updates leave it alone.
 * A daily estimate requires all points per position (e.g. 24 hourly or eight three-hourly). A month or year requires each expected day or native calendar label. Unfinished cells keep temporary samples for overlap replacement until the day is complete.
 * Scientific NaNs count as acquired labels and remain excluded from numerical sums, weights and extrema.
-* Factor-1 Source and Hour products store the original field. Other products store weighted sums and weights or sums and counts, along with native extrema. Combined products also include the maximum contributor count.
+* Factor-1 Source products store the original field. Derived products store weighted sums and weights or sums and counts, along with native extrema. Combined products also include the maximum contributor count.
 * `--disk-space-multiplier` sets the size limit for data ingestion.
 * If an aggregation fails but has a complete standardized checkpoint, fix and retry with `.venv/bin/python -m storage.ingest_data.ingest_data --resume`.
 
@@ -163,6 +276,12 @@ access:
 - The 30-day half-life controls query weighting only.
 - Polaris also checks actual filesystem free space before a provider request and before standardization. A configured allocation does not reserve disk space at the operating system level.
 - A retry reuses queued files without downloading them again. The `transfers.jsonl` log records file sizes.
+- Approval estimates managed storage from the provider rectangle, its native timestamps
+  and the final set of retained levels. Monthly transfers for the same variable and
+  rectangle are priced together so a complete year counts once. Shared grids are
+  charged once per domain. A separate transfer allowance uses eight bytes per
+  native observation plus 65,536 bytes per file. Compression and partition
+  rewrites make actual byte counts differ from these planning estimates.
 
 ### Query monitor
 

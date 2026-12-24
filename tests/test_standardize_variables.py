@@ -62,6 +62,7 @@ def test_singleton_source_coordinate_becomes_provenance_attribute():
         {"value": (("number", "timestamp", "y", "x"), np.ones((1, 1, 1, 1)))},
         coords={
             "number": [0],
+            "expver": ("timestamp", ["0001"]),
             "timestamp": pd.date_range("2020-01-01", periods=1),
             "latitude": ("y", [10.0]),
             "longitude": ("x", [20.0]),
@@ -73,6 +74,9 @@ def test_singleton_source_coordinate_becomes_provenance_attribute():
     assert "number" not in result.coords
     assert "number" not in result.dims
     assert result.attrs["polaris_source_coordinate_number"] == 0
+    assert result.attrs["polaris_source_coordinate_expver"] == "0001"
+    assert result.value.dims == ("timestamp", "y", "x")
+    np.testing.assert_array_equal(result.timestamp, data.timestamp)
 
 
 def test_standardize_renames_variable_and_preserves_compression(tmp_path):

@@ -101,7 +101,7 @@ def test_approve_decline_estimate_and_extend_policy(service):
     assert len(cds.calls) == 2
     assert len(_read_jsonl(settings.query_log)) == 4
     variable = _read_jsonl(settings.datasets_catalog)[0]["variables"]["2m_temperature"]
-    assert variable["levels"] == levels((1, "day"), (1, "hour"))
+    assert variable["levels"] == levels((1, "day"), (1, "source"))
 
 
 def test_failed_acquisition_reuses_verified_shard_and_replans(service):
@@ -271,7 +271,7 @@ def test_review_reports_expanded_provider_scope_and_uses_variable_policy(service
     assert plan["records"][0]["aggregation"] == "accumulated"
     assert "24 samples/day" in plan["review"][-1]
     assert "lat 20 to 20.25" in plan["review"][-1]
-    assert plan["records"][0]["levels"] == levels((1, "hour"))
+    assert plan["records"][0]["levels"] == levels((1, "source"))
     q = remote_query(dataset="carra_height", variable="temperature",
                      region=dict(west=-43, east=-42, south=67, north=68),
                      additional_parameters={"height": "30m", "region": "west"})
@@ -564,10 +564,12 @@ def test_monitor_charges_shared_transfer_once_and_unions_retention_levels(servic
     assert len(plan["download"]) == 2 and not plan["deferred"]
     assert len(plan["requests"]) == len(plan["records"]) == 1
     assert plan["projected_transfer_bytes"] == 96 * 8 + 65536
-    assert plan["projected_bytes"] - plan["storage_bytes"] == 9_000_000 + 96 * (32 + 80) + 65536
+    assert plan["records"][0]["levels"] == levels((1, "day"), (1, "source"))
+    assert plan["projected_bytes"] - plan["storage_bytes"] == plan["requests"][0]["storage_bytes"]
+    assert plan["requests"][0]["storage_bytes"] > plan_download(remote_query(), settings)["storage_bytes"]
     apply_plan(plan, plan["id"], settings)
     assert len(cds.calls) == 1
-    assert {r["temporal_resolution"] for r in _read_jsonl(settings.product_index)} == {"Day", "Hour"}
+    assert {r["temporal_resolution"] for r in _read_jsonl(settings.product_index)} == {"Day", "Source"}
     assert not propose(settings)["download"]
 
 
@@ -603,7 +605,7 @@ def test_monitor_accounts_for_second_level_even_with_no_extra_transfer(service):
     now = datetime.now(timezone.utc)
     log(settings, remote_query(), now)
     log(settings, remote_query(time_unit="Hour"), now-timedelta(days=5))
-    settings.access["storage_bytes"] = storage_bytes(settings) + 9_000_000 + 96 * 72 + 65536
+    settings.access["storage_bytes"] = storage_bytes(settings) + plan_download(remote_query(), settings)["storage_bytes"]
     plan = propose(settings, now=now)
     assert len(plan["download"]) == len(plan["deferred"]) == 1
     assert plan["records"][0]["levels"] == levels((1, "day"))

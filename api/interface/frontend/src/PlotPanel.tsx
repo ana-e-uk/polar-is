@@ -54,17 +54,6 @@ function selectedDataset(group: ResultGroup, catalog: Catalog) {
     ?.datasets.find((dataset) => dataset.name === group.source.dataset);
 }
 
-function coordinateTrace(
-  projected: boolean,
-  longitudes: Array<number | null>,
-  latitudes: Array<number | null>,
-  trace: Omit<Data, "type">,
-): Data {
-  return projected
-    ? { ...trace, type: "scattergeo", lon: longitudes, lat: latitudes } as Data
-    : { ...trace, type: "scatter", x: longitudes, y: latitudes } as Data;
-}
-
 function coordinateSpacing(values: number[]): number {
   if (values.length < 2) return 1;
   const differences = values.slice(1)
@@ -219,15 +208,6 @@ function areaPlot(group: ResultGroup, catalog: Catalog, range: ValueRange): Area
   return { traces, cells, projectedGrid };
 }
 
-function coastlineTrace(projected: boolean, coastlines: CoastlineCoordinates): Data {
-  return coordinateTrace(projected, coastlines.longitudes, coastlines.latitudes, {
-    mode: "lines",
-    line: { color: "#344e5c", width: 1.2 },
-    hoverinfo: "skip",
-    showlegend: false,
-  } as Omit<Data, "type">);
-}
-
 function clippedCoastlineTrace(
   coastlines: CoastlineCoordinates,
   xRange: [number, number],
@@ -249,7 +229,10 @@ function clippedCoastlineTrace(
     longitudes.push(longitude);
     latitudes.push(latitude);
   });
-  return coastlineTrace(false, { longitudes, latitudes });
+  return {
+    type: "scatter", mode: "lines", x: longitudes, y: latitudes,
+    line: { color: "#344e5c", width: 1.2 }, hoverinfo: "skip", showlegend: false,
+  } as Data;
 }
 
 function lambertProject(group: ResultGroup, longitude: number, latitude: number): [number, number] | null {
@@ -443,7 +426,7 @@ function SpatialPlot({ group, catalog, range, snapshot, pinned, onPin, onUnpin }
   useEffect(() => {
     if (!plotRef.current) return;
     let disposed = false;
-    let plotly: typeof import("plotly.js-dist-min").default | null = null;
+    let plotly: typeof import("./plotly").default | null = null;
     const element = plotRef.current;
     const data = group.data;
     if (data.kind !== "heatmap" && data.kind !== "find-area") return;
@@ -520,7 +503,7 @@ function SpatialPlot({ group, catalog, range, snapshot, pinned, onPin, onUnpin }
     };
 
     const coastlineRequest = loadCoastlines().catch(() => null);
-    void Promise.all([import("plotly.js-dist-min"), coastlineRequest]).then(([{ default: Plotly }, coastlines]) => {
+    void Promise.all([import("./plotly"), coastlineRequest]).then(([{ default: Plotly }, coastlines]) => {
       if (disposed) return;
       plotly = Plotly;
       if (projected && plot.projectedGrid) {
@@ -560,7 +543,7 @@ function TimePlot({ result, catalog, snapshot, pinned, onPin, onUnpin }: { resul
   useEffect(() => {
     if (!plotRef.current) return;
     let disposed = false;
-    let plotly: typeof import("plotly.js-dist-min").default | null = null;
+    let plotly: typeof import("./plotly").default | null = null;
     const element = plotRef.current;
     const groups = result.groups;
     if (groups.every(({ data }) => data.kind === "find-time" && !data.values.length)) {
@@ -600,7 +583,7 @@ function TimePlot({ result, catalog, snapshot, pinned, onPin, onUnpin }: { resul
         line: { color: "#dc2626", width: 1.5, dash: "dash" },
       }];
     }
-    void import("plotly.js-dist-min").then(({ default: Plotly }) => {
+    void import("./plotly").then(({ default: Plotly }) => {
       if (disposed) return;
       plotly = Plotly;
       Plotly.react(element, traces, layout, { responsive: true, displaylogo: false });

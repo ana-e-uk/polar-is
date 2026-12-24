@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -11,24 +12,95 @@ AGGREGATION_VERSION = 1
 # Calendar membership uses the provider timestamp, including for accumulations.
 DAY_DEFINITION = "UTC timestamp labels [00:00, next 00:00)"
 RESOLUTIONS = {"Hour": "1H", "Day": "1D", "Month": "1MS", "Year": "1YS"}
-FREQUENCIES = {"1H": "1h", "3H": "3h", "1D": "1D", "1MS": "1MS", "1YS": "1YS"}
+# Ordered by interval length. A week is seven days anchored to the source labels.
+FREQUENCIES = {
+    "15MIN": "15min", "30MIN": "30min", "1H": "1h", "2H": "2h", "3H": "3h",
+    "6H": "6h", "12H": "12h", "1D": "1D", "1W": "7D", "1MS": "1MS", "1YS": "1YS",
+}
+ORDER = tuple(FREQUENCIES)
+FIXED_STEPS = {k: pd.Timedelta(v) for k, v in FREQUENCIES.items() if k not in ("1MS", "1YS")}
+DAILY_SAMPLES = {k: pd.Timedelta(days=1) // v for k, v in FIXED_STEPS.items()
+                 if v <= pd.Timedelta(days=1)}
 REDUCERS = {"average": "mean", "accumulated": "sum"}
+
+
+def utc_index(timestamps):
+    """Interpret naive provider labels as UTC and convert aware instants before grouping."""
+    if isinstance(timestamps, xr.DataArray):
+        timestamps = timestamps.to_index()
+    if isinstance(timestamps, xr.CFTimeIndex):
+        raise ValueError("Polaris requires Gregorian timestamps representable in UTC")
+    return pd.DatetimeIndex(pd.to_datetime(timestamps, utc=True)).tz_localize(None)
+
+
+def current_utc_year():
+    """Use the same calendar as provider timestamp labels."""
+    return datetime.now(timezone.utc).year
+
+
+def _ordered_years(years):
+    """Keep the rolling rule first, followed by any explicit year exceptions."""
+    return tuple(sorted(set(years), key=lambda y: 0 if y == "current" else y))
 
 
 @dataclass(frozen=True, order=True)
 class HierarchyLevel:
     time_unit: str
     coarseness_factor: int
+    years: tuple[int | str, ...] = ()
+
+    def resolved_years(self, current_year):
+        """Resolve the rolling rule for one run without changing the saved policy."""
+        return sorted({current_year if y == "current" else y for y in self.years})
 
     def resolution(self, native):
         return native if self.time_unit == "Source" else RESOLUTIONS[self.time_unit]
 
     def to_dict(self):
         factor = self.coarseness_factor
-        return {
+        result = {
             "space": "source" if factor == 1 else f"coarsen-{factor}",
             "time": self.time_unit.lower(),
         }
+        if self.years:
+            result["years"] = list(self.years)
+        return result
+
+
+def calendar_units(native, *, include_native=False):
+    """Select the calendar intervals a source can supply, in increasing duration."""
+    rank = ORDER.index(normalize_temporal_resolution(native))
+    first = rank if include_native else rank + 1
+    return tuple(unit for unit, cadence in RESOLUTIONS.items() if ORDER.index(cadence) >= first)
+
+
+def default_levels(native="1H"):
+    """Retain full native observations for the current UTC year and rollups for all years."""
+    levels = (
+        HierarchyLevel("Source", 1, ("current",)),
+        HierarchyLevel("Source", 4),
+        HierarchyLevel("Hour", 2),
+        HierarchyLevel("Day", 2),
+        HierarchyLevel("Month", 1),
+        HierarchyLevel("Month", 4),
+        HierarchyLevel("Year", 2),
+        HierarchyLevel("Year", 4),
+    )
+    units = ("Source", *calendar_units(native))
+    return [level.to_dict() for level in levels if level.time_unit in units]
+
+
+def union_levels(levels):
+    """Merge native retention years, with an unrestricted request covering all years."""
+    merged = {}
+    for level in levels:
+        key = level.time_unit, level.coarseness_factor
+        if key in merged:
+            previous = merged[key].years
+            years = _ordered_years(previous + level.years) if previous and level.years else ()
+            level = HierarchyLevel(*key, years)
+        merged[key] = level
+    return tuple(sorted(merged.values()))
 
 
 def product_policy(record, native, settings):
@@ -36,12 +108,12 @@ def product_policy(record, native, settings):
         raise ValueError("aggregation must be average or accumulated")
     if native not in FREQUENCIES:
         raise ValueError(f"Unsupported native cadence {native}")
-    levels = record.get("levels")
+    levels = record["levels"] if "levels" in record else default_levels(native)
     if not isinstance(levels, list) or not levels:
         raise ValueError("levels must be a nonempty list of space/time pairs")
     result = []
     for item in levels:
-        if not isinstance(item, dict) or set(item) != {"space", "time"}:
+        if not isinstance(item, dict) or set(item) - {"years"} != {"space", "time"}:
             raise ValueError("Each level requires space and time")
         space = item["space"]
         match = re.fullmatch(r"coarsen-([1-9][0-9]*)", str(space))
@@ -51,14 +123,30 @@ def product_policy(record, native, settings):
         unit = str(item["time"]).title()
         if unit not in (*RESOLUTIONS, "Source"):
             raise ValueError(f"Unsupported time level {unit!r}")
-        level = HierarchyLevel(unit, factor)
-        order = list(FREQUENCIES)
-        if order.index(level.resolution(native)) < order.index(native):
+        years = ()
+        if "years" in item:
+            selected = item["years"]
+            if (unit != "Source" or factor != 1 or not isinstance(selected, list)
+                    or not selected or any(y != "current" and (type(y) is not int or not 1 <= y <= 9999)
+                                           for y in selected)):
+                raise ValueError('years requires a nonempty list of years or "current" on source/source')
+            years = _ordered_years(selected)
+        level = HierarchyLevel(unit, factor, years)
+        if ORDER.index(level.resolution(native)) < ORDER.index(native):
             raise ValueError(f"{unit} is finer than {native}")
         if level in result:
             raise ValueError(f"Duplicate level {item}")
         result.append(level)
-    return tuple(sorted(result))
+    # Combined records are daily derived statistics, never raw observations.
+    if not record.get("combined"):
+        result = [HierarchyLevel("Source", level.coarseness_factor, level.years)
+                  if level.resolution(native) == native else level for level in result]
+    return union_levels(result)
+
+
+def partition_periods(timestamps, time_unit):
+    """Group fine products by month and calendar rollups by year."""
+    return timestamps.to_period("M" if time_unit in {"Source", "Hour", "Day"} else "Y")
 
 
 def time_ranges(timestamps, resolution):
@@ -115,6 +203,10 @@ def reduce_statistics(stats, *, frequency=None, factor=1):
         method = {"polaris_min": "min", "polaris_max": "max", "source_count": "max"}.get(
             name, "sum"
         )
+        # Empty Dask chunks have no extrema. Use the reduction identity within
+        # each chunk and restore missing values from the final valid count.
+        if name in ("polaris_min", "polaris_max"):
+            array = array.fillna(np.inf if method == "min" else -np.inf)
         if frequency:
             temporal = "min" if name == "polaris_covered_count" else method
             array = getattr(array.resample(timestamp=frequency), temporal)(skipna=True)
@@ -126,6 +218,10 @@ def reduce_statistics(stats, *, frequency=None, factor=1):
         elif name in ("source_count", "polaris_count"):
             array = array.fillna(0).astype("int16" if name == "source_count" else "int32")
         result[name] = array
+    valid = result.get("polaris_count", result.get("polaris_weight_sum"))
+    for name in ("polaris_min", "polaris_max"):
+        if name in result:
+            result[name] = result[name].where(valid > 0)
     return xr.Dataset(result)
 
 
@@ -152,21 +248,16 @@ def values_from_statistics(stats, aggregation):
 
 _RESOLUTION_ALIASES = {
     "H": "1H",
-    "1H": "1H",
-    "3H": "3H",
+    **{key: key for key in FREQUENCIES},
     "W": "1W",
-    "1W": "1W",
     "7D": "1W",
     "D": "1D",
-    "1D": "1D",
     "M": "1MS",
     "1M": "1MS",
     "MS": "1MS",
-    "1MS": "1MS",
     "Y": "1YS",
     "1Y": "1YS",
     "YS": "1YS",
-    "1YS": "1YS",
 }
 
 
@@ -177,42 +268,31 @@ def normalize_temporal_resolution(value: str) -> str:
         raise ValueError(f"Unsupported temporal resolution: {value!r}") from error
 
 
-def complete_period_labels(
-    timestamp: xr.DataArray,
-    native_resolution: str,
-    target_resolution: str,
-) -> list[np.datetime64]:
-    """Return labels whose complete native timestamp sequence is present."""
-    index = pd.DatetimeIndex(timestamp.values)
+def expected_samples(starts, native, target, anchor):
+    """Count native labels in each calendar interval using one known source timestamp."""
+    if native == target:
+        return 1
+    stops = starts + pd.tseries.frequencies.to_offset(FREQUENCIES[target])
+    if ORDER.index(target) < ORDER.index(native):
+        # Only used for an explicitly requested approximation below native resolution.
+        native_end = starts + pd.tseries.frequencies.to_offset(FREQUENCIES[native])
+        return (stops - starts) / (native_end - starts)
+    if native == "1MS":
+        return 12
+    step = FIXED_STEPS[native]
+    # Weekly labels can occur four or five times per month.
+    first = starts + ((anchor - starts) % step)
+    return (stops - first + step - pd.Timedelta(seconds=1)) // step
+
+
+def complete_period_labels(timestamp, native_resolution, target_resolution):
+    """Count aligned UTC labels in each calendar interval, respecting the source phase."""
+    index = utc_index(timestamp)
     if not index.is_monotonic_increasing or not index.is_unique:
         raise ValueError("timestamp must be strictly increasing and unique")
-    target_frequency = FREQUENCIES[target_resolution]
-    native_frequency = FREQUENCIES[native_resolution]
-    labels = pd.DatetimeIndex(
-        xr.DataArray(
-            np.ones(index.size, dtype=np.int8),
-            coords={"timestamp": index},
-            dims="timestamp",
-        )
-        .resample(timestamp=target_frequency)
-        .sum()["timestamp"]
-        .values
-    )
-    target_offset = pd.tseries.frequencies.to_offset(target_frequency)
-    valid = []
-    for label in labels:
-        next_label = label + target_offset
-        actual = index[(index >= label) & (index < next_label)]
-        expected = pd.date_range(
-            label,
-            next_label,
-            freq=native_frequency,
-            inclusive="left",
-        )
-        # Some products timestamp interval midpoints (for example 01:30 for a
-        # three-hour interval). Uniform cadence is validated before this
-        # function; a full interval count therefore establishes completeness
-        # without requiring boundary-aligned timestamp labels.
-        if len(actual) == len(expected):
-            valid.append(label.to_datetime64())
-    return valid
+    if index.empty or native_resolution == target_resolution:
+        return list(index.values)
+    frequency = FREQUENCIES[target_resolution]
+    counts = pd.Series(1, index=index).resample(frequency).size()
+    expected = expected_samples(counts.index, native_resolution, target_resolution, index[0])
+    return list(counts.index[counts == expected].values)

@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from polaris.config import Settings
-from polaris.services.result_serializer import serialize_group, serialize_result
+from polaris.services.result_serializer import serialize_result
 from polaris.visualization.plot_model import build_plot_model
 from polaris.visualization.png_renderer import render_png
-from storage.hierarchy import RESOLUTIONS
+from storage.hierarchy import FIXED_STEPS, RESOLUTIONS
 from storage.query_data.fallback import domain_grid, is_combined, requested_mask
 from storage.query_data.executor import QueryResult, complete_guards, execute_plan
 from storage.ingest_data.publication import store_snapshot
@@ -133,8 +133,9 @@ def _interval_count(query, native):
         return last.year - first.year + 1
     if cadence == "1MS":
         return 12 * (last.year - first.year) + last.month - first.month + 1
-    seconds = {"1D": 86400, "3H": 10800, "1H": 3600}[cadence]
-    return int((last - first).total_seconds() // seconds) + 1
+    seconds = FIXED_STEPS[cadence].total_seconds()
+    # Source queries include every native label in the final requested hour.
+    return math.ceil(((last - first).total_seconds() + 3600) / seconds)
 
 
 def _check_limit(label, actual, name, default):

@@ -45,19 +45,23 @@ class Window:
 
 def bucket_parts(info, grid_shape, settings):
     """Cut the full grid at aligned bucket edges, then select tiles touching this crop."""
+    path = settings.bucket_lookup_dir / f"{info['grid_id']}.jsonl"
+    yield from aligned_tiles(Window.of(info), grid_shape, read_bucket_lookup(path), settings)
+
+
+def aligned_tiles(crop, grid_shape, buckets, settings):
+    """Share the physical tile boundaries with read-only ingestion estimates."""
     step = math.lcm(*settings.supported_coarseness_factors)
     ny, nx = grid_shape
     ys, xs = {0, ny}, {0, nx}
-    path = settings.bucket_lookup_dir / f"{info['grid_id']}.jsonl"
     # Projected bucket rectangles may overlap. Their edges define cuts, never
     # multiple owners of the same cell. Only the true grid edge can be short.
-    for bucket in read_bucket_lookup(path):
+    for bucket in buckets:
         for axis, cuts, size in (("y", ys, ny), ("x", xs, nx)):
             for side in ("start", "stop"):
                 edge = getattr(bucket, f"grid_{axis}_{side}")
                 if edge < size:
                     cuts.add(edge // step * step)
-    crop = Window.of(info)
     for y, bottom in pairwise(sorted(ys)):
         for x, right in pairwise(sorted(xs)):
             tile = Window(y, x, bottom, right)

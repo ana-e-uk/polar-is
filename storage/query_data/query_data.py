@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import calendar
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import lru_cache
 import json
 import math
@@ -12,7 +12,7 @@ import re
 from typing import Any, Mapping
 
 from polaris.config import Settings, get_settings
-from storage.hierarchy import RESOLUTIONS
+from storage.hierarchy import FIXED_STEPS, RESOLUTIONS
 from storage.space_containers import container_definitions
 
 
@@ -429,9 +429,8 @@ def _longitude_intervals(region: BoundingBox) -> tuple[tuple[float, float], ...]
 
 
 def _first_time_label(start: datetime, resolution: str) -> datetime:
-    if resolution in {"1H", "3H", "1D"}:
-        hours = {"1H": 1, "3H": 3, "1D": 24}[resolution]
-        step = timedelta(hours=hours)
+    if resolution in FIXED_STEPS:
+        step = FIXED_STEPS[resolution].to_pytimedelta()
         origin = datetime(1970, 1, 1)
         step_count = math.ceil((start - origin) / step)
         return origin + step_count * step
@@ -445,9 +444,8 @@ def _first_time_label(start: datetime, resolution: str) -> datetime:
 
 
 def _next_time_label(timestamp: datetime, resolution: str) -> datetime:
-    if resolution in {"1H", "3H", "1D"}:
-        hours = {"1H": 1, "3H": 3, "1D": 24}[resolution]
-        return timestamp + timedelta(hours=hours)
+    if resolution in FIXED_STEPS:
+        return timestamp + FIXED_STEPS[resolution].to_pytimedelta()
     if resolution == "1MS":
         if timestamp.month == 12:
             return datetime(timestamp.year + 1, 1, 1)

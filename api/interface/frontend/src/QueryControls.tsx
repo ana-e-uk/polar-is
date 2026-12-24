@@ -34,14 +34,10 @@ export default function QueryControls({ catalog, form, onChange, onSubmit, onSho
   }
 
   function productsFor(nextDatasets: Dataset[], variable: string): AvailableProduct[] {
-    const cadence = nextDatasets.length === 1 ? nextDatasets[0].temporal_sampling[0] : undefined;
-    const products = catalog.time_units.filter(unit => unit !== "Hour" || !cadence || cadence === "1H").flatMap((time_unit) =>
+    const units = nextDatasets.length === 1 ? nextDatasets[0].time_units : catalog.time_units;
+    return units.flatMap((time_unit) =>
       catalog.coarseness_factors.map((coarseness_factor) => ({ variable, time_unit, coarseness_factor })),
     );
-    return Array.from(new Map(products.map((product) => [
-      `${product.time_unit}:${product.coarseness_factor}`,
-      product,
-    ])).values());
   }
 
   function withValidProduct(next: QueryForm, nextDatasets: Dataset[], variable: string): QueryForm {

@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from storage import hierarchy
 from storage.bucket_lookup import ensure_bucket_lookup
 from storage.catalog import stable_128_bit_id
 from storage.grid_topology import (
@@ -17,6 +18,8 @@ from storage.grid_topology import (
     ensure_grid_catalog,
 )
 from storage.hierarchy import (
+    DAILY_SAMPLES,
+    FIXED_STEPS,
     FREQUENCIES,
     complete_period_labels,
     normalize_temporal_resolution,
@@ -37,9 +40,6 @@ from storage.ingest_data.product_partitions import (
 from storage.ingest_data.windows import Window, bucket_parts
 
 
-DAILY_SAMPLES = {"1H": 24, "3H": 8, "1D": 1}
-
-
 def support_index(settings):
     return settings.products_dir.parent / "support" / "series.jsonl"
 
@@ -53,7 +53,7 @@ def resolve_grid(native, record):
             template = opened.load()
     else:
         template = native
-    if record.get("dataset") == "carra_height":
+    if record.get("dataset") in ("carra_height", "carra_single_level"):
         domain = record["additional_parameters"]["region"]
         if (template.sizes["y"], template.sizes["x"]) != CARRA_DOMAINS[domain][:2]:
             raise ValueError("CARRA requires a complete regional grid or grid_template")
@@ -117,7 +117,7 @@ def check_cadence(index, cadence):
         if not valid.all() or not (index == index.normalize()).all():
             raise ValueError(f"Expected aligned {cadence} timestamps")
         return 0
-    seconds = int(pd.Timedelta(FREQUENCIES[cadence]).total_seconds())
+    seconds = int(FIXED_STEPS[cadence].total_seconds())
     phases = {int(t.timestamp()) % seconds for t in index}
     if len(phases) != 1:
         raise ValueError(f"Timestamp alignment differs from declared {cadence}")
@@ -135,7 +135,7 @@ def combination_parameters(record):
 
 def invalidate_combined(info, days, support, settings):
     """Mark dependent products without running a combination or importing xESMF."""
-    if info["temporal_resolution"] in ("1MS", "1YS"):
+    if info["temporal_resolution"] not in DAILY_SAMPLES:
         return
     # Invalidate stored dependencies even if combination is currently disabled
     # or its configuration was removed.
@@ -221,7 +221,7 @@ def publish(stats, area, record, level, settings):
 def publish_calendar(record, rows, months, area, settings, fresh=None):
     """Build calendar candidates from complete time sequences on each source cell."""
     native = record["temporal_resolution"]
-    base = native if native in ("1MS", "1YS") else "1D"
+    base = "1D" if native in DAILY_SAMPLES else native
     levels = product_policy(record, native, settings)
     written = []
     for unit in ("Day", "Month", "Year"):
@@ -291,7 +291,7 @@ def _with_retained_cells(chunk, info, settings):
         if (
             row["series_id"] != info["series_id"]
             or row["coarseness_factor"] != 1
-            or row["temporal_resolution"] not in ("Source", "Hour")
+            or row["temporal_resolution"] != "Source"
             or row["time_start"][:7] != stamps[0].strftime("%Y-%m")
         ):
             continue
@@ -316,23 +316,50 @@ def _with_retained_cells(chunk, info, settings):
     return result
 
 
-def _publish_native_levels(chunk, info, levels, area, settings):
+def _publish_native_levels(chunk, info, levels, area, settings, current_year):
     """Keep requested native labels and their exact spatial acquisition mask."""
     written = []
     stats = None
     for level in levels:
-        if level.time_unit not in ("Source", "Hour"):
+        if level.time_unit != "Source":
             continue
         if level.coarseness_factor == 1:
+            # Rollover limits new coverage. Retained peers still accept corrections.
+            year = chunk.get_index("timestamp")[0].year
+            restricted = bool(level.years) and year not in level.resolved_years(current_year)
             data = chunk.value.to_dataset(name=info["variable"])
             data["polaris_covered_count"] = chunk.present.astype("uint8")
-            written.extend(write_product_partitions(data, info, level, settings))
+            written.extend(write_product_partitions(data, info, level, settings, existing_only=restricted))
         else:
             if stats is None:
                 source = _with_retained_cells(chunk, info, settings)
                 stats = samples(source.value, source.present)
             written.extend(publish(stats, area, info, level, settings))
     return written
+
+
+def _complete_intervals(chunk, cadence, target):
+    """Reduce only cells containing every timestamp in a UTC hour or day."""
+    frequency = FREQUENCIES[target]
+    stats = reduce_statistics(samples(chunk.value, chunk.present), frequency=frequency)
+    required = FIXED_STEPS[target] // FIXED_STEPS[cadence]
+    complete = chunk.present.resample(timestamp=frequency).sum() == required
+    return _mask_incomplete(stats.assign(polaris_covered_count=complete.astype("uint8")))
+
+
+def _publish_hours(chunk, row, targets, area, settings):
+    """Finish subhourly rollups using pending samples before daily support discards them."""
+    if row.get("pending_ranges"):
+        with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as old:
+            prior = old.pending_value.rename(pending_time="timestamp")
+            mask = old.pending_present.rename(pending_time="timestamp")
+            stamps = prior.get_index("timestamp").union(chunk.get_index("timestamp"))
+            chunk = chunk.reindex(timestamp=stamps, fill_value={"present": False, "value": np.nan})
+            chunk["value"] = chunk.value.where(chunk.present, prior.reindex(timestamp=stamps))
+            chunk["present"] = chunk.present | mask.reindex(timestamp=stamps, fill_value=False)
+            chunk.load()
+    stats = _complete_intervals(chunk, row["temporal_resolution"], "1H")
+    return [part for level in targets for part in publish(stats, area, row, level, settings)]
 
 
 def _daily_stats(values, present):
@@ -405,7 +432,8 @@ def _update_support(chunk, row, settings):
     required = DAILY_SAMPLES.get(row["temporal_resolution"], 1)
     old = xr.load_dataset(path) if path.exists() else xr.Dataset()
     stamps = chunk.get_index("timestamp")
-    days = stamps.normalize()
+    # Weekly observations keep their provider label, including its time of day.
+    days = stamps.normalize() if row["temporal_resolution"] in DAILY_SAMPLES else stamps
     dates = days.unique().union(old.indexes.get("timestamp", pd.DatetimeIndex([])))
     fields = _support_fields(old, dates, row)
     unfinished = []
@@ -413,7 +441,7 @@ def _update_support(chunk, row, settings):
     for i, day in enumerate(dates):
         # Direct daily, monthly and yearly observations can replace a peer.
         frozen = (required > 1) & (fields["acquired"][i] == required)
-        labels, values, present = _day_samples(chunk, old, day, frozen)
+        labels, values, present = _day_samples(chunk, old, day.normalize(), frozen)
         update = present.any(axis=0)
         if not update.any():
             continue
@@ -469,6 +497,7 @@ def _source_tiles(record, native, settings):
 
 def ingest_batch(records, settings):
     """Collect all intersecting shards before publishing each tile and month once."""
+    current_year = hierarchy.current_utc_year()
     rows = _read_jsonl(support_index(settings))
     tiles = {}
     with ExitStack() as stack:
@@ -483,17 +512,18 @@ def ingest_batch(records, settings):
                     months[month].append((slices, values.isel(timestamp=labels == month)))
         written = []
         for info, area, months in tiles.values():
-            written.extend(_ingest_tile(info, area, months, rows, settings))
+            written.extend(_ingest_tile(info, area, months, rows, settings, current_year))
     if tiles:
         rows.sort(key=lambda r: (r["series_id"], r["month"]))
         _write_jsonl_atomically(support_index(settings), rows)
     return written
 
 
-def _ingest_tile(info, area, months, rows, settings):
+def _ingest_tile(info, area, months, rows, settings, current_year):
     """Update native peers and derive missing calendar cells only for affected periods."""
     series = info["series_id"]
     levels = product_policy(info, info["temporal_resolution"], settings)
+    hourly = [level for level in levels if level.time_unit == "Hour"]
     written = []
     changed = set()
     rebuild = set()
@@ -520,8 +550,10 @@ def _ingest_tile(info, area, months, rows, settings):
             rows.append(row)
         chunk = _overlay(pieces, info["shape"])
         prior_days = set(row["day_revisions"])
-        native_writes = _publish_native_levels(chunk, info, levels, area, settings)
+        native_writes = _publish_native_levels(chunk, info, levels, area, settings, current_year)
         written.extend(native_writes)
+        if hourly:
+            written.extend(_publish_hours(chunk, row, hourly, area, settings))
         updated = _update_support(chunk, row, settings)
         changed.update(updated)
         # Independent levels remain usable. Only cross-level predicate pruning
@@ -532,10 +564,7 @@ def _ingest_tile(info, area, months, rows, settings):
                 row["shared_extrema"] = False
                 required = DAILY_SAMPLES.get(info["temporal_resolution"], 1)
                 if required > 1 and updated and any(level.coarseness_factor > 1 for level in levels):
-                    stats = samples(chunk.value, chunk.present)
-                    daily = reduce_statistics(stats, frequency="1D")
-                    complete = chunk.present.resample(timestamp="1D").sum() == required
-                    fresh[month] = daily.assign(polaris_covered_count=complete.astype("uint8"))
+                    fresh[month] = _complete_intervals(chunk, info["temporal_resolution"], "1D")
     rebuild.update(day[:7] for day in changed)
     if rebuild:
         written.extend(publish_calendar(info, rows, rebuild, area, settings, fresh))

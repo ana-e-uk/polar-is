@@ -10,7 +10,6 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from polaris.config import get_settings
 from storage.catalog import (
     DatasetCatalogRecord,
     ProductIndexRecord,
@@ -20,8 +19,10 @@ from storage.hierarchy import (
     AGGREGATION_VERSION,
     DAY_DEFINITION,
     expected_counts,
+    partition_periods,
     product_policy,
     time_ranges,
+    union_levels,
 )
 from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
 
@@ -78,11 +79,7 @@ def _time_partition_groups(
     time_unit: str,
 ) -> list[tuple[str, np.ndarray]]:
     timestamps = pd.DatetimeIndex(data["timestamp"].values)
-    labels = (
-        timestamps.strftime("%Y-%m")
-        if time_unit in {"Source", "Hour", "Day"}
-        else timestamps.strftime("%Y")
-    )
+    labels = partition_periods(timestamps, time_unit).astype(str)
     return [(label, np.flatnonzero(labels == label)) for label in dict.fromkeys(labels)]
 
 
@@ -134,7 +131,7 @@ def write_netcdf(data, path, target_bytes=4 * 1024 * 1024):
 
 def variable_metadata(record, previous, settings):
     """Validate immutable scientific properties and extend the retention policy."""
-    fields = ("aggregation", "levels", "units", "temporal_resolution", "spatial_resolution")
+    fields = ("aggregation", "units", "temporal_resolution", "spatial_resolution")
     metadata = {key: record[key] for key in fields}
     metadata["source_temporal_resolution"] = metadata.pop("temporal_resolution")
     metadata["aggregation_version"] = AGGREGATION_VERSION
@@ -143,10 +140,10 @@ def variable_metadata(record, previous, settings):
     levels = set(product_policy(record, native, settings))
     if previous:
         for key, value in metadata.items():
-            if key != "levels" and previous.get(key, value) != value:
+            if previous.get(key, value) != value:
                 raise ValueError(f"Conflicting {key} for {record['variable']}")
-        levels.update(product_policy(previous, native, settings))
-    metadata["levels"] = [level.to_dict() for level in sorted(levels)]
+        levels.update(product_policy(dict(previous, combined=record.get("combined")), native, settings))
+    metadata["levels"] = [level.to_dict() for level in union_levels(levels)]
     return metadata
 
 
@@ -176,7 +173,7 @@ def register_variable(record, settings):
     return metadata["levels"]
 
 
-def _merge_cells(part, path, previous, expected, record, factor, replace):
+def _merge_cells(part, path, previous, expected, record, factor, replace, existing_only):
     """Replace peers and promote incomplete estimates only with complete cells."""
     old = xr.load_dataset(path)
     offsets = {
@@ -194,6 +191,8 @@ def _merge_cells(part, path, previous, expected, record, factor, replace):
     }
     old, part = xr.align(old, part, join="outer", fill_value=fills)
     take = part.polaris_covered_count > 0
+    if existing_only:
+        take &= old.polaris_covered_count > 0
     if not replace:
         full = expected.assign_coords(y=part.y, x=part.x)
         take &= (old.polaris_covered_count == 0) | (
@@ -232,7 +231,7 @@ def _compact_product(part, expected, record, factor):
     return part, bounds
 
 
-def write_product_partitions(data, record, level, settings):
+def write_product_partitions(data, record, level, settings, *, existing_only=False):
     """Publish stable tile and calendar identities independently for each level."""
     variant_id, _ = dataset_variant_identity(record)
     variable = record["variable"]
@@ -247,7 +246,6 @@ def write_product_partitions(data, record, level, settings):
     written = []
     removed = False
     for label, indices in _time_partition_groups(stored, time_unit):
-        part = stored.isel(timestamp=indices).load()
         identity = dict(
             series_id=record["series_id"],
             tile=[record["grid_y_start"], record["grid_x_start"]],
@@ -257,6 +255,9 @@ def write_product_partitions(data, record, level, settings):
             version=AGGREGATION_VERSION,
         )
         pid = stable_128_bit_id(identity)
+        if existing_only and pid not in existing:
+            continue
+        part = stored.isel(timestamp=indices).load()
         relative = PurePosixPath(
             "products",
             variant_id,
@@ -268,7 +269,7 @@ def write_product_partitions(data, record, level, settings):
         path = settings.products_dir.parent / relative
         if pid in existing and not record.get("combined"):
             part = _merge_cells(
-                part, path, existing[pid], expected, record, coarseness_factor, replace
+                part, path, existing[pid], expected, record, coarseness_factor, replace, existing_only
             )
             if part is None:
                 continue

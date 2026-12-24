@@ -9,12 +9,12 @@ import pandas as pd
 from storage.grid_topology import (
     canonical_grid, canonical_grid_id, carra_coordinates, domain_key, era5_template,
 )
-from storage.hierarchy import RESOLUTIONS, time_ranges
+from storage.hierarchy import DAILY_SAMPLES, RESOLUTIONS, time_ranges
 from storage.ingest_data.combine_data import (
     combination_groups, combine_contributors, daily_contributors, dataset_key,
     regrid_daily_to_target,
 )
-from storage.ingest_data.incremental import DAILY_SAMPLES, combination_parameters, support_index
+from storage.ingest_data.incremental import combination_parameters, support_index
 from storage.ingest_data.product_partitions import dataset_variant_identity
 from storage.ingest_data.windows import Window
 from storage.query_data.layout import _coarsen_coordinate, _load_grid, _spatial_mask, query_stop
@@ -81,9 +81,11 @@ def retained_blocks(q, settings, index):
             continue
         native = row["temporal_resolution"]
         cadence = "1D" if native in DAILY_SAMPLES else native
-        unit = {"1D": "Day", "1MS": "Month", "1YS": "Year"}[cadence]
+        unit = "Day" if cadence == "1D" else "Source"
         if row.get("combined"):
             days = [stamp for stamp, signature in row["observations"].items() if signature]
+        elif native not in DAILY_SAMPLES:
+            days = row["observations"]
         else:
             days = row["day_revisions"]
         if days:

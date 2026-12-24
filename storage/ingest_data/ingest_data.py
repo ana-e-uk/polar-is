@@ -25,8 +25,8 @@ from storage.catalog import (
     GridCatalogRecord,
     ProductIndexRecord,
 )
-from storage.grid_topology import add_grid_topology, canonical_grid_id, domain_key
-from storage.hierarchy import normalize_temporal_resolution, product_policy
+from storage.grid_topology import canonical_grid_id, domain_key
+from storage.hierarchy import normalize_temporal_resolution, product_policy, union_levels
 from storage.ingest_data.aggregate_data import (
     aggregate_standardized_metadata,
     infer_native_temporal_resolution,
@@ -38,14 +38,11 @@ from storage.ingest_data.downloaded_manifest import (
 )
 from storage.ingest_data.incremental import check_cadence, resolve_grid, support_index
 from storage.ingest_data.product_partitions import dataset_variant_identity, variable_metadata
+from storage.limits import storage_bytes
 from storage.ingest_data.standardize import (
-    get_standard_var_name,
-    inspect_grid,
     open_files,
-    remove_singleton_source_coordinates,
-    sort_lat_lon,
+    prepare_source,
     standardize,
-    validate_lat_lon,
 )
 
 DISK_SPACE_MULTIPLIER = 2.5
@@ -92,10 +89,16 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _normalize_record(record: dict[str, Any]) -> dict[str, Any]:
+def _normalize_parameters(record: dict[str, Any]) -> dict[str, Any]:
+    """Use the same selector spelling for management policies and downloaded files."""
     result = dict(record)
     if "additional_parameters" not in result and "additional_params" in result:
         result["additional_parameters"] = result.pop("additional_params")
+    return result
+
+
+def _normalize_record(record: dict[str, Any]) -> dict[str, Any]:
+    result = _normalize_parameters(record)
     if "file_paths" in result:
         paths = result["file_paths"]
         if not isinstance(paths, list) or not all(
@@ -103,13 +106,6 @@ def _normalize_record(record: dict[str, Any]) -> dict[str, Any]:
         ):
             raise ValueError("file_paths must be a list of path strings")
         result["file_paths"] = [str(path) for path in paths]
-    return result
-
-
-def _normalize_request(record: dict[str, Any]) -> dict[str, Any]:
-    result = dict(record)
-    if "additional_parameters" not in result and "additional_params" in result:
-        result["additional_parameters"] = result.pop("additional_params")
     return result
 
 
@@ -128,7 +124,7 @@ def _read_data_to_manage(path: Path) -> list[dict[str, Any]]:
         raise ValueError(f"{path} must contain a non-empty JSON record or record list")
     if not all(isinstance(record, dict) for record in value):
         raise ValueError(f"Every entry in {path} must be a JSON object")
-    return [_normalize_request(record) for record in value]
+    return [_normalize_parameters(record) for record in value]
 
 
 def _record_matches_request(available: dict[str, Any], request: dict[str, Any]) -> bool:
@@ -140,20 +136,23 @@ def _record_matches_request(available: dict[str, Any], request: dict[str, Any]) 
     )
 
 
-def _validate_request(record: dict[str, Any], number: int) -> None:
-    missing = REQUEST_FIELDS - record.keys()
+def _validate_fields(record, required, label):
+    """Check shared selectors before validating paths or provider instructions."""
+    missing = required - record.keys()
     if missing:
-        raise ValueError(f"Data-to-manage record {number} lacks {sorted(missing)}")
+        raise ValueError(f"{label} lacks {sorted(missing)}")
+    for name in ("repository", "dataset", "variable", "temporal_resolution"):
+        if not isinstance(record[name], str) or not record[name].strip():
+            raise ValueError(f"{label} has invalid {name!r}")
+    if not isinstance(record["additional_parameters"], dict):
+        raise ValueError(f"{label} additional_parameters must be an object")
+
+
+def _validate_request(record: dict[str, Any], number: int) -> None:
+    _validate_fields(record, REQUEST_FIELDS, f"Data-to-manage record {number}")
     if "file_paths" in record:
         raise ValueError(
             f"data_to_manage.json records must not contain file_paths; record {number} does"
-        )
-    for name in ("repository", "dataset", "variable", "temporal_resolution"):
-        if not isinstance(record[name], str) or not record[name].strip():
-            raise ValueError(f"Data-to-manage record {number} has invalid {name!r}")
-    if not isinstance(record["additional_parameters"], dict):
-        raise ValueError(
-            f"Data-to-manage record {number} additional_parameters must be an object"
         )
 
 
@@ -228,7 +227,7 @@ def select_data_to_manage(
                     merged.update(product_policy(previous, cadence, settings))
                 policies[key] = {
                     "aggregation": request["aggregation"],
-                    "levels": [level.to_dict() for level in sorted(merged)],
+                    "levels": [level.to_dict() for level in union_levels(merged)],
                 }
         selected_indices.update(matches)
 
@@ -482,14 +481,7 @@ def prep_storage(settings: Settings | None = None) -> None:
 
 
 def _validate_record(record: dict[str, Any], number: int) -> None:
-    missing = REQUIRED_FIELDS - record.keys()
-    if missing:
-        raise ValueError(f"Record {number} lacks {sorted(missing)}")
-    for name in ("repository", "dataset", "variable", "temporal_resolution"):
-        if not isinstance(record[name], str) or not record[name].strip():
-            raise ValueError(f"Record {number} has invalid {name!r}")
-    if not isinstance(record["additional_parameters"], dict):
-        raise ValueError(f"Record {number} additional_parameters must be an object")
+    _validate_fields(record, REQUIRED_FIELDS, f"Record {number}")
     paths = record["file_paths"]
     if not isinstance(paths, list) or not paths:
         raise ValueError(f"Record {number} must have a non-empty file_paths list")
@@ -577,15 +569,7 @@ def check_data(
 
         try:
             with open_files(record["file_paths"], variable=record["variable"]) as source:
-                data, grid_info = inspect_grid(source)
-                if grid_info["grid_type"] == "rectilinear":
-                    data = sort_lat_lon(data)
-                elif grid_info["grid_type"] == "curvilinear":
-                    data = validate_lat_lon(data)
-
-                data, variable = get_standard_var_name(data, record, settings=settings)
-                data, grid_type = add_grid_topology(data, variable, grid_info["grid_type"])
-                data = remove_singleton_source_coordinates(data)
+                data, variable, grid_type = prepare_source(source, record=record, settings=settings)
                 _, grid = resolve_grid(data, dict(record, grid_type=grid_type))
                 grid_id = canonical_grid_id(grid)
 
@@ -756,6 +740,7 @@ def _finish_ingestion(settings):
     """Publish and verify the source batch before attempting derived products."""
     from storage.ingest_data.combine_data import combine_published
 
+    before = storage_bytes(settings)
     written = aggregate_standardized_metadata(settings=settings)
     result = verify_aggregate(settings, written)
     try:
@@ -772,7 +757,10 @@ def _finish_ingestion(settings):
         and len(_read_jsonl(settings.product_index)) != result["partitions"]
     ):
         result = verify_aggregate(settings, written + combined)
-    return {**result, "combined_partitions": len(combined)}
+    after = storage_bytes(settings)
+    print(f"Managed storage change: {after - before:+,} bytes ({after:,} bytes total)")
+    return {**result, "combined_partitions": len(combined), "managed_bytes_before": before,
+            "managed_bytes_after": after, "storage_delta_bytes": after - before}
 
 
 def _ingest_data_unlocked(

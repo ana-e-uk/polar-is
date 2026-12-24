@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from storage import hierarchy
 from storage.catalog import stable_128_bit_id
 from storage.grid_topology import carra_projection
 from storage.hierarchy import HierarchyLevel, RESOLUTIONS, product_policy
@@ -168,11 +169,22 @@ def _policy(q, settings, source, *, combined=False):
     if not aggregation:
         raise ValueError(f"No registered aggregation or provider default for {dataset}/{q.variable}")
     level = HierarchyLevel("Day", 1) if combined else HierarchyLevel(q.time_unit, q.coarseness_factor)
-    levels = saved.get("levels", []) + [level.to_dict()]
+    levels = list(saved.get("levels", []))
+    years = next((v["years"] for v in levels if v.get("years")), ())
+    if (level.coarseness_factor == 1 and level.resolution(native) == native
+            and years):
+        # Approval extends retention over the queried years, even if only some need transfers.
+        retained = HierarchyLevel("Source", 1, tuple(years))
+        covered = set(retained.resolved_years(hierarchy.current_utc_year()))
+        extra = tuple(y for y in range(q.time_start.year, q.time_end.year + 1) if y not in covered)
+        if extra:
+            levels.append(HierarchyLevel("Source", 1, extra).to_dict())
+    elif level.to_dict() not in levels:
+        levels.append(level.to_dict())
     base.update(aggregation=aggregation, temporal_resolution=native,
                 spatial_resolution=definition["grid"]["resolution"][0],
-                levels=[v for i, v in enumerate(levels) if v not in levels[:i]])
-    product_policy(base, native, settings)
+                levels=levels)
+    base["levels"] = [v.to_dict() for v in product_policy(base, native, settings)]
     return base
 
 
@@ -180,7 +192,11 @@ def _review_lines(records, requests):
     """Show actual provider expansion and policy changes on both interactive clients."""
     lines = []
     for record in records:
-        levels = ", ".join(f"{item['space']}/{item['time']}" for item in record["levels"])
+        levels = ", ".join(
+            f"{item['space']}/{item['time']}" +
+            (f" ({', '.join(map(str, item['years']))})" if item.get("years") else "")
+            for item in record["levels"]
+        )
         line = f"Keep {record['dataset']} ({record['aggregation']}) at {levels}."
         if line not in lines:
             lines.append(line)

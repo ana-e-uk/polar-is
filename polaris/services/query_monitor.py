@@ -77,13 +77,18 @@ def propose(settings, *, now=None):
         for key, items in sorted(groups.items()):
             variant, variable, unit, factor = key
             source = variants[variant]
+            # Carry the registered year restriction through retirement and approval.
+            level = HierarchyLevel(unit, factor).to_dict()
+            policy = source["variables"][variable]["levels"]
+            retained = next((v for v in policy if v["space"] == level["space"]
+                             and v["time"] == level["time"]), level)
             levels.append(dict(
                 variant=variant, variable=variable,
                 repository=source["repository"], dataset=source["dataset"],
                 additional_parameters=source["additional_parameters"],
                 first_label=min(r["time_start"] for r in items),
                 last_label=max(r["time_end"] for r in items),
-                level=HierarchyLevel(unit, factor).to_dict(), score=scores[key],
+                level=retained, score=scores[key],
                 partitions=[r["partition_id"] for r in items],
                 bytes=sum((settings.products_dir.parent / r["relative_path"]).stat().st_size
                           for r in items),

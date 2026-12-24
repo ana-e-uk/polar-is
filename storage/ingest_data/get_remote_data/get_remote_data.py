@@ -14,6 +14,8 @@ import xarray as xr
 
 from storage.catalog import stable_128_bit_id
 from storage.grid_topology import CARRA_DOMAINS, domain_key, era5_axes
+from storage.hierarchy import FREQUENCIES, product_policy, union_levels
+from storage.ingest_data.estimate import estimate_provider_requests
 from storage.limits import storage_budget
 from storage.ingest_data.downloaded_manifest import append_downloaded_record
 from storage.ingest_data.get_remote_data.repo_copernicusclimatedatastore import (
@@ -21,6 +23,7 @@ from storage.ingest_data.get_remote_data.repo_copernicusclimatedatastore import 
 )
 from storage.ingest_data.incremental import support_index
 from storage.ingest_data.product_partitions import _read_jsonl, dataset_variant_identity
+from storage.ingest_data.standardize import prepare_source
 
 EXECUTORS = {"copernicusclimatedatastore": cds}
 
@@ -36,6 +39,11 @@ class DownloadRequest:
     end: date
     variable: str
     selector: dict
+
+    def timestamps(self):
+        """Use the same full provider days for approval estimates and download verification."""
+        frequency = FREQUENCIES[self.selector["temporal_resolution"]]
+        return pd.date_range(self.start, self.end + timedelta(days=1), freq=frequency, inclusive="left")
 
 
 def plan_requests(record, settings):
@@ -87,19 +95,10 @@ def plan_requests(record, settings):
 
 
 def _verify(path, request, settings):
-    from storage.ingest_data.standardize import inspect_grid
-
     definition = settings.name_docs[request.repository][request.dataset]
     with xr.open_dataset(path) as source:
-        data, _ = inspect_grid(source)
-        if request.selector["variable"] not in data.data_vars:
-            raise ValueError("Missing requested variable in download")
-        index = pd.DatetimeIndex(data.timestamp.values)
-        freq = "1h" if request.dataset == "era5_single_level" else "3h"
-        expected = pd.date_range(
-            request.start, request.end + timedelta(days=1), freq=freq, inclusive="left"
-        )
-        if not np.array_equal(index.values, expected.values):
+        data, _, _ = prepare_source(source, variable=request.selector["variable"])
+        if not np.array_equal(data.timestamp.values, request.timestamps().values):
             raise ValueError(f"Incomplete time coverage in {request.collection}")
         if request.dataset == "carra_height":
             region = request.selector["additional_parameters"]["region"]
@@ -154,16 +153,20 @@ def provider_grid(record, settings, registered):
 
 def merge_policies(records, settings):
     """Apply the union of levels for a variable to every shard in the batch."""
+    saved = {(r["dataset_variant_id"], var): policy
+             for r in _read_jsonl(settings.datasets_catalog)
+             for var, policy in r["variables"].items()}
     levels, unique = {}, {}
     for record in records:
         key = _variable_key(record, settings)
-        policy = levels.setdefault(key, [])
-        for level in record["levels"]:
-            if level not in policy:
-                policy.append(level)
+        native = record["temporal_resolution"]
+        if key not in levels:
+            levels[key] = list(product_policy(saved[key], native, settings)) if key in saved else []
+        levels[key].extend(product_policy(record, native, settings))
         identity = stable_128_bit_id({k: v for k, v in record.items() if k != "levels"})
-        unique[identity] = dict(record, levels=policy)
-    return list(unique.values())
+        unique[identity] = record
+    merged = {k: [level.to_dict() for level in union_levels(items)] for k, items in levels.items()}
+    return [dict(r, levels=merged[_variable_key(r, settings)]) for r in unique.values()]
 
 
 def _plan_batch(records, settings):
@@ -172,43 +175,30 @@ def _plan_batch(records, settings):
               if all(Path(p).exists() for p in r["file_paths"])}
     planned, estimates = {}, {}
     registered = registered_grids(settings)
-    grids, charged = {}, set()
+    groups = {}
     for record in merge_policies(records, settings):
         key = _variable_key(record, settings)
-        if key not in grids:
-            grids[key] = provider_grid(record, settings, registered)
-        gid, axes = grids[key]
         for req in plan_requests(record, settings):
-            if req.request_id in estimates:
+            if req.request_id in planned:
                 continue
             planned[req.request_id] = req
-            params = req.parameters
-            if gid and axes is not None:
-                lat, lon = axes
-                n, w, s, e = params.get("area", (90, 0, -90, 359.75))
-                if not (lat[0] <= s <= n <= lat[-1] and lon[0] <= w <= e <= lon[-1]):
-                    raise ValueError("Request exceeds the registered ERA5 grid")
-            if "area" in params:
-                n, w, s, e = params["area"]
-                cells = (round((n-s)*4)+1) * (round((e-w)*4)+1)
-            elif req.dataset == "era5_single_level":
-                cells = 721 * 1440
-            else:
-                ny, nx = CARRA_DOMAINS[record["additional_parameters"]["region"]][:2]
-                cells = ny * nx
-            observations = cells * len(params["time"]) * len(params["day"])
-            # Allow for file headers and a one-time global grid on first acquisition.
-            grid_bytes = 0
-            geometry = req.dataset, params.get("domain")
-            if not gid and geometry not in charged:
-                grid_bytes = 9_000_000 if req.dataset == "era5_single_level" else 64_000_000
-                charged.add(geometry)
+            area = tuple(req.parameters.get("area", ()))
+            groups.setdefault((key, area), (record, []))[1].append(req)
+
+    charged = set()
+    for record, requests in groups.values():
+        gid, _ = provider_grid(record, settings, registered)
+        geometry = domain_key(record)
+        costs = estimate_provider_requests(record, requests, settings,
+                                           reuse_grid=bool(gid) or geometry in charged)
+        charged.add(geometry)
+        for req, (observations, transfer, added) in zip(requests, costs, strict=True):
             estimates[req.request_id] = dict(
                 request_id=req.request_id, dataset=req.dataset, variable=req.variable,
-                parameters=params, queued=req.request_id in queued, grid_id=gid,
+                parameters=req.parameters, queued=req.request_id in queued, grid_id=gid,
                 observations=observations,
-                download_bytes=0 if req.request_id in queued else 8 * observations + 65536,
-                storage_bytes=grid_bytes + observations * (32 + 40 * len(record["levels"])) + 65536,
+                download_bytes=0 if req.request_id in queued else transfer,
+                storage_bytes=added,
             )
     return planned, estimates
 

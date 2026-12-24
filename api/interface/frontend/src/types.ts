@@ -12,6 +12,7 @@ export type Dataset = {
   additional_parameters: Record<string, Array<string | number>>;
   variants_by_variable?: Record<string, Record<string, string | number>[]>;
   temporal_sampling: string[];
+  time_units: string[];
   grid: GridDefinition | null;
   available_products?: AvailableProduct[];
 };

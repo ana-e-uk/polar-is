@@ -28,10 +28,9 @@ from storage.grid_topology import (
     ensure_grid_catalog,
     era5_template,
 )
-from storage.hierarchy import product_policy, samples
+from storage.hierarchy import DAILY_SAMPLES, product_policy, samples
 from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
 from storage.ingest_data.incremental import (
-    DAILY_SAMPLES,
     _save_month,
     combination_parameters,
     publish_calendar,

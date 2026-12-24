@@ -11,7 +11,11 @@ import xarray as xr
 from test_ingest_data import _settings, _write_jsonl
 
 from polaris.config import get_settings
+from storage.grid_topology import era5_template
+from storage.hierarchy import default_levels
+from storage.ingest_data.estimate import estimate_ingestion
 from storage.ingest_data.get_remote_data.get_remote_data import (
+    describe_requests,
     plan_requests,
     retrieve_requests,
 )
@@ -32,6 +36,24 @@ def remote(**updates):
         remote=dict(start="2020-02-29", end="2020-03-01", coordinates=[10, 10.25, 20, 20.25]),
     )
     return {**record, **updates}
+
+
+@pytest.mark.parametrize("days", [1, 365])
+def test_storage_approval_uses_actual_grid_and_final_calendar_products(tmp_path, monkeypatch, days):
+    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    settings = _settings(tmp_path)
+    settings.name_docs = get_settings().name_docs
+    dates = pd.date_range("2025-01-01", periods=days * 24, freq="h")
+    policy = remote(levels=default_levels(), remote=dict(start="2025-01-01", end=str(dates[-1].date())))
+    requests = describe_requests([policy], settings)
+    local = estimate_ingestion(54_312_192, era5_template(), dates, "1H", policy, settings=settings)
+    assert len(requests) == (1 if days == 1 else 12)
+    assert sum(r["storage_bytes"] for r in requests) == local["estimated_added_bytes"]
+    assert sum(r["observations"] for r in requests) == 721 * 1440 * len(dates)
+    if days == 1:
+        assert requests[0]["storage_bytes"] < requests[0]["download_bytes"]
+    else:
+        assert sum(v["labels"] for v in local["levels"] if v["time"] == "year") == 2
 
 
 def test_provider_calendar_seam_footprint_and_carra():
@@ -239,9 +261,9 @@ def test_shifted_era5_download_extends_policy_and_preserves_daily_totals(tmp_pat
     rows = _read_jsonl(settings.product_index)
     assert _read_jsonl(settings.datasets_catalog)[0]["variables"]["total_precipitation"][
         "levels"
-    ] == [day, hour]
+    ] == [day, dict(hour, time="source")]
     assert {(r["grid_x_start"], r["grid_x_stop"], r["temporal_resolution"]) for r in rows} == {
-        (40, 50, "Day"), (44, 50, "Hour"),
+        (40, 50, "Day"), (44, 50, "Source"),
     }
     for row in rows:
         with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as product:

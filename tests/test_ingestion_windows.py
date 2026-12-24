@@ -73,9 +73,9 @@ def test_shifted_windows_with_shared_samples_and_new_dates(tmp_path, single_batc
     a, b = np.full_like(native, np.nan), np.full_like(native, np.nan)
     a[:6, :10] = native[:6, :10]
     b[2:, 2:] = native[2:, 2:]
-    np.testing.assert_allclose(mosaic(settings, "Hour", dates[0]), a)
-    np.testing.assert_allclose(mosaic(settings, "Hour", dates[12]), np.fmax(a, b))
-    np.testing.assert_allclose(mosaic(settings, "Hour", dates[24]), b)
+    np.testing.assert_allclose(mosaic(settings, "Source", dates[0]), a)
+    np.testing.assert_allclose(mosaic(settings, "Source", dates[12]), np.fmax(a, b))
+    np.testing.assert_allclose(mosaic(settings, "Source", dates[24]), b)
     for date, field in [(dates[0], a), (dates[24], b)]:
         expected = field.reshape(4, 2, 6, 2).sum(axis=(1, 3)) * 24
         np.testing.assert_allclose(mosaic(settings, "Day", date), expected)
@@ -161,8 +161,8 @@ def test_first_batch_infers_cadence_and_levels_across_shards(tmp_path):
     rest = crop(tmp_path, "rest", bounds, dates.delete([1, 4]), policy=levels((1, "hour")))
     ingest(settings, tmp_path, sparse, rest)
     rows = {r["temporal_resolution"]: r for r in products(settings).values()}
-    assert set(rows) == {"Hour", "Day"}
-    assert read_product(settings, rows["Hour"]).sizes["timestamp"] == 24
+    assert set(rows) == {"Source", "Day"}
+    assert read_product(settings, rows["Source"]).sizes["timestamp"] == 24
     assert read_product(settings, rows["Day"]).polaris_count.min() == 96
 
 
@@ -214,7 +214,7 @@ def test_newest_native_values_include_nan_without_changing_coarser_cells(tmp_pat
     assert after.keys() == before.keys()
     changed = [row for key, row in after.items() if row != before[key]]
     assert len(changed) == 1
-    assert changed[0]["temporal_resolution"] == "Hour"
+    assert changed[0]["temporal_resolution"] == "Source"
     assert changed[0]["coarseness_factor"] == 1
     data = read_product(settings, changed[0])
     assert "polaris_covered_count" not in data
@@ -269,7 +269,7 @@ def test_finer_downloads_do_not_recombine_or_split_existing_days(tmp_path, monke
     assert [r for r in _read_jsonl(support_index(settings)) if r.get("combined")] == support
     hourly = [r for k, r in after.items() if k not in before]
     assert len(hourly) == 2
-    assert all(r["temporal_resolution"] == "Hour" for r in hourly)
+    assert all(r["temporal_resolution"] == "Source" for r in hourly)
     assert all(read_product(settings, r).sizes["timestamp"] == 48 for r in hourly)
 
 
@@ -302,7 +302,8 @@ def test_day_peer_replacement_refreshes_only_its_combined_day(tmp_path, monkeypa
         offset = 5 if "source_count" in data else 10
         expected = np.broadcast_to(np.arange(96.).reshape(8, 12)[:4, :4], (2, 4, 4)).copy()
         expected[0, 1, 1] += offset
-        np.testing.assert_array_equal(data.polaris_sum, expected)
+        np.testing.assert_array_equal(data.polaris_sum if "source_count" in data else data.rain,
+                                      expected)
 
 
 def test_new_spatial_hour_level_includes_previously_retained_neighbors(tmp_path):

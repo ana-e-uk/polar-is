@@ -104,10 +104,13 @@ Create a copy of POLARIS to manage the data in your local storage.
     ```
 
 2. Prepare a management policy and local manifest or Copernicus request using the
-   [v1 ingestion guide](storage/README.md). Start with a fresh storage root. The driver
+   [v1 ingestion guide](storage/README.md). The [default policy](storage/README.md#configure-ingestion)
+   stores native factor-1 observations for the current UTC calendar year and
+   coarser products for every year. Start with a fresh storage root. The driver
    creates the configured directories. Existing stores from earlier layouts must
    be kept separate.
-3. Run the ingestion driver with your own input paths.
+3. Optionally [estimate ingestion time and storage](storage/README.md#estimate-time-and-storage-before-ingestion).
+   Run the ingestion driver with your own input paths.
 
    ```bash
    .venv/bin/python -m storage.ingest_data.ingest_data --data-to-manage ./data_to_manage.json --downloaded-manifest ./local.jsonl

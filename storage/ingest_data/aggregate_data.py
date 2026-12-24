@@ -15,7 +15,7 @@ import pandas as pd
 import xarray as xr
 
 from polaris.config import get_settings
-from storage.hierarchy import normalize_temporal_resolution
+from storage.hierarchy import FIXED_STEPS, normalize_temporal_resolution, utc_index
 from storage.ingest_data.incremental import ingest_batch
 from storage.ingest_data.publication import staged_store
 from storage.ingest_data.standardize import read_metadata
@@ -34,7 +34,7 @@ def infer_native_temporal_resolution(
 ) -> str:
     """Infer cadence while allowing gaps in a declared regular series."""
     declared = normalize_temporal_resolution(declared_resolution)
-    index = pd.DatetimeIndex(timestamp.values)
+    index = utc_index(timestamp)
 
     if not index.is_monotonic_increasing or not index.is_unique:
         raise ValueError("timestamp must be strictly increasing and unique")
@@ -45,12 +45,7 @@ def infer_native_temporal_resolution(
     nanoseconds = index.to_numpy(dtype="datetime64[ns]").astype(np.int64)
     differences = np.diff(nanoseconds)
 
-    fixed_intervals = {
-        "1H": pd.Timedelta(hours=1).value,
-        "3H": pd.Timedelta(hours=3).value,
-        "1D": pd.Timedelta(days=1).value,
-        "1W": pd.Timedelta(days=7).value,
-    }
+    fixed_intervals = {name: step.value for name, step in FIXED_STEPS.items()}
 
     # Preserve the existing behavior when the data have one exact,
     # recognizable cadence.
