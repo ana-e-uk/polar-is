@@ -57,10 +57,12 @@ python3 -m venv .venv
 
 ### Connect to POLARIS
 ```bash
-.venv/bin/polar-is --output ./polar-is-results
+.venv/bin/polar-is \
+    --server https://iharpv.cs.umn.edu \
+    --output ./polar-is-results
 ```
 
-By default, the CLI connects to the University of Minnesota server. The `--output` option specifies where files will be downloaded.
+By default, the CLI connects to the University of Minnesota server unless `POLARIS_API_URL` is set. The `--output` option specifies where files will be downloaded.
 
 ### Submit a query
 Use `catalog` to view supported repositories, datasets, and variables.

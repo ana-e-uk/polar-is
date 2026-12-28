@@ -6,16 +6,14 @@ During ingestion, POLARIS standardizes incoming observations, precomputes select
 
 During query processing, POLARIS uses metadata and geographic indexes to identify which partitions contain the required information.
 
-## Storage concepts
+## Storage components
 
-### Repositories and datasets
 In this documentation, a **repository** is an organization or service that provides environmental data. A **dataset** is a collection of observations available through that repository.
 
 For example, Copernicus Climate Data Store provides both ERA5 and CARRA.
 
 A **dataset variant** identifies a dataset together with its additional parameters. CARRA temperature at 15 m in the eastern domain and CARRA temperature at 30 m in the eastern domain represent different variants.
 
-### Variables
 A variable identifies a physical quantity, such as temperature, pressure, or precipitation.
 
 Different repositories may use different names for the same quantity. POLARIS uses a **canonical variable name** to provide a consistent representation across datasets.
@@ -27,53 +25,50 @@ Different repositories may use different names for the same quantity. POLARIS us
 | `sp` | `surface_pressure` |
 | `tp` | `total_precipitation` |
 
-These mappings are defined in `config.yaml` under `name_docs`.
+Mappings are defined in `config.yaml` under `name_docs`.
 
-### Data girds
 A **data grid** defines the geographic locations of a dataset's spatial cells.
 
 POLARIS supports datasets with different grid structures. ERA5 uses regular latitude/longitude grid, while CARRA uses a projected grid.
 
 A **canonical gird** represents the full spatial domain of a dataset. Observaitons covering smaller regions retain their positions within that grid.
 
-This allows POLARIS to align overlapping downloads and conbine observations received at different itmes.
-
-### Buckets
 A **bucket** is a geographic region used to narrow spatial searches across datasets.
 
 POLARIS divides the Earth into a common latitude/longitude grid. Each dataset maintains a lookup that maps these geographic buckets to the corresponding portions of its own data grid.
 
-The default bucket configuration is defined in `config.yaml`.
-```yaml
-container_grid:
-  lon_min: 0
-  lat_min: -90
-  lon_size: 60
-  lat_size: 30
-```
-
-This configuration creates geographic buckets spanning $60^{\circ}$ of longitude and $30^{\circ}$ of latitude. 
+The default bucket configuration is defined in `config.yaml`. This configuration creates geographic buckets spanning $60^{\circ}$ of longitude and $30^{\circ}$ of latitude. 
 
 When a user selects a region, POLARIS identifies the overlapping buckets and uses their lookup records to locate candidate data. 
+ 
+**Change geographic buckets.**
+Edit `container_grid` in `config.yaml`.
 
-### Partitions
+Longitude size must divide $360^{\circ}$ exactly, and latitude size must divide $180^{\circ}$ exactly. The latitude origin must remain $-90^{\circ}$.
+
+Changing these parameters requires regenerating the bucket lookup for every registered grid.
+
 A **partition** is a physical NetCDF file containing a portion of a stored data product.
 
 Partitions divide products along two dimensions.
 * **Space.** Each partition covers a section of the dataset's grid.
 * **Time.** Each partition covers a calendar period determined by its temporal resolution.
 
-| Product resolution | Temporal partition |
-|---|---|
-| Source | Month |
-| Hour | Month |
-| Day | Month |
-| Month | Year |
-| Year | Year |
-
 A query covering a small area and a short interval can read the relevant partitons without opening the entire dataset.
 
-### Metadata
+**Change spatial partitions**
+
+Spatial paratition boundaries are determined by `align_tiles()` in `storage/ingest_data/windows.py`.
+
+The partitioning logic aligns tile boundaries with the supported coarseness factors and ensures that each native cell belongs to a single spatial partition.
+
+**Change temporal partitions**
+
+Temporal partition boundaries are determined by `partition_periods()` in `storage/hierarchy.py`.
+
+Changing this function affects how new products are grouped into files. Existing files retain their previous layout until they are migrated or rebuilt.
+
+## Metadata
 The product index is stored in `metadata.jsonl`. Each line describes one stored partition and includes information used to locate it.
 
 | Metadata | Description |
@@ -89,7 +84,8 @@ The product index is stored in `metadata.jsonl`. Each line describes one stored 
 
 POLARIS searches this index before reading the observation files.
 
-### Storage hierarchy
+## Storage hierarchy
+
 A **hierarchy level** is a combination of spatial and temporal resolutions.
 
 For example, hourly temperature at $0.25^{\circ}$, daily temperature at $0.5^{\circ}$, and monthly temperature at $1^{\circ}$ represent three hierarchy levels of the same ERA5 variable.
@@ -135,20 +131,8 @@ POLARIS generates calendar levels that are coarser than the source sampling inte
 
 For example, hourly ERA5 data can produce daily, monthly, and yearly aggregates. Three-hourly CARRA observations cannot produce exact hourly observations.
 
-#### Default hierarchy levels
-When an ingestion policy omits levels, POLARIS uses the following defaults.
+**Aggregation**
 
-| Temporal resolution | Spatial factors | Observation years |
-|---|---|---|
-| Source | 1 | Current UTC calendar year |
-| Source | 4 | All years |
-| Hour | 2 | All years, when applicable |
-| Day | 2 | All years, when applicable |
-| Month | 1, 4 | All years, when applicable |
-| Year | 2, 4 | All years, when applicable |
-
-
-### Ingestion aggregation
 Each managed variable has an aggregation policy describing how its observations should be combined when creating coarser products.
 
 | Policy | Behavior | Examples |
@@ -156,17 +140,7 @@ Each managed variable has an aggregation policy describing how its observations 
 | `average` | Averages valid observations over time and accounts for cell area across space | Temperature, pressure |
 | `accumulated` | Sums valid observations across time and space | Snowfall, total precipitation |
 
-Derived products retain information such as sums, weights, observation counts, and extrema. This information allows POLARIS to combine aggregates correctly during subsequent queries.
-
-### Query aggregation
-A query specifies how the requested data should be summarized.
-
-```text
-mean
-min
-max
-sum
-```
+Derived products retain information such as sums, weights, observation counts, and extrema so POLARIS can combine aggregates correctly during subsequent queries.
 
 ## Data ingestion
 Ingestion adds observations to the POLARIS data store.
@@ -239,11 +213,7 @@ Include `levels` to select which products should be stored.
 ```json
 {
   "repository": "copernicusclimatedatastore",
-  "dataset": "era5_single_level",
-  "variable": "t2m",
-  "spatial_resolution": 0.25,
-  "temporal_resolution": "1H",
-  "additional_parameters": {},
+  ...,
   "aggregation": "average",
   "levels": [
     {
@@ -293,6 +263,7 @@ Add a `remote` object to the management record.
   "coordinates": [-50, -40, 65, 70]
 }
 ```
+
 ### 3. Estimate time and storage before ingestion
 Estimate the ingestion cost of a local NetCDF file
 ```bash
@@ -371,10 +342,10 @@ To retry combination independently, run the following command.
 .venv/bin/python -m storage.ingest_data.combine_data
 ```
 
-## Query planning and execution
+## Query management
 The query system determines which stored observations are necessary to answer a request.
 
-### Query planning
+**Query planning**
 1. Identify requested data and spatial and temporal grid.
 2. Use bucket lookups and `metadata.jsonl` to locate candidate partitions.
 3. Check the actual observation coverage and select suitable hierarchy levels.
@@ -382,10 +353,11 @@ The query system determines which stored observations are necessary to answer a 
 
 The planner selects the coarsest available products that preserve the information needed by the request.
 
-### Query execution
-The executor reads the selected portions of each partition, combines their values and aggregation statistics, and resamples observations when needed.
+**Query execution**
 
-It then applies the requested function and produces the result.
+A query specifies how the requested data should be summarized: *mean, min, max, sum*.
+
+The executor reads the selected portions of each partition, combines their values and aggregation statistics, and resamples observations when needed. It then applies the requested function and produces the result.
 
 The query manager handles additional downloads separately.
 
@@ -419,29 +391,3 @@ For example, consider a 100 GB allocation with 50 GB of managed data.
 | Remaining managed storage allowance | 75 GB − 50 GB | 25 GB |
 | Ordinary download allowance | 10% of remaining 50 GB | 5 GB |
 | Interactive download allowance | 20% of remaining 50 GB | 10 GB |
-
-## Changing the storage layout
-
-### Change geographic buckets.
-Edit `container_grid` in `config.yaml`.
-```yaml
-container_grid:
-  lon_min: 0
-  lat_min: -90
-  lon_size: 30
-  lat_size: 15
-```
-
-Longitude size must divide $360^{\circ}$ exactly, and latitude size must divide $180^{\circ}$ exactly. The latitude origin must remain $-90^{\circ}$.
-
-Changing these parameters requires regenerating the bucket lookup for every registered grid.
-
-### Change spatial partitions
-Spatial paratition boundaries are determined by `align_tiles()` in `storage/ingest_data/windows.py`.
-
-The partitioning logic aligns tile boundaries with the supported coarseness factors and ensures that each native cell belongs to a single spatial partition.
-
-### Change temporal partitions
-Temporal partition boundaries are determined by `partition_periods()` in `storage/hierarchy.py`.
-
-Changing this function affects how new products are grouped into files. Existing files retain their previous layout until they are migrated or rebuilt.

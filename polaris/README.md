@@ -5,33 +5,18 @@ The `polaris/` component coordinates user queries, access to storage, additional
 It connects the web and command-line interfaces to the storage system.
 
 ## Components
-```text
-polaris/
-├── config.py
-├── services/
-│   ├── job_service.py
-│   ├── query_service.py
-│   ├── acquisition.py
-│   ├── query_log.py
-│   ├── query_monitor.py
-│   ├── result_serializer.py
-│   └── cleanup.py
-└── visualization/
-    ├── plot_model.py
-    └── png_renderer.py
-```
 
-| Component | Responsibility |
-|---|---|
-| Configuration | Loads shared settings from `config.yaml` |
-| Job service | Schedules queries and maintains their status |
-| Query service | Validates query cost and coordinates execution |
-| Acquisition | Identifies missing observations and prepares download proposals |
-| Query log | Records accepted queries |
-| Query monitor | Evaluates storage |
-| Result serializer | Converts query results into structures used by clients |
-| Visualization | Generates plots and PNG files |
-| Cleanup | Removes expired query outputs |
+| Component | Responsibility | File |
+|---|---|---|
+| Configuration | Loads shared settings from `config.yaml` | `config.py` |
+| Job service | Schedules and maintains queries | `job_service.py` |
+| Query service | Validates query cost and arranges execution | `query_service.py` |
+| Acquisition | Identifies missing observations, makes download proposals | `acquisition.py` |
+| Query log | Records queries | `query_log.py` |
+| Query monitor | Evaluates storage | `query_monitor.py` |
+| Result serializer | Prepares query results for clients | `result_serializer.py` |
+| Visualization | Generates plots and PNG files | `visualization/` |
+| Cleanup | Removes expired query outputs | `cleanup.py` |
 
 ### Query lifecycle
 A query passes through five main stages.
@@ -89,26 +74,20 @@ When a query cannot be fully answered from storage, POLARIS determines whether t
 ```text
 Missing observations
         │
-        ▼
 Identify provider requests
         │
-        ▼
 Estimate download and storage size
         │
-        ▼
 Check configured limits
         │
-        ▼
 Request user decision
         │
-        ▼
 Download and ingest approved data
         │
-        ▼
 Replan and execute the query
 ```
 
-The proposed download may cover a larger area or time interval than the original query because repositories impose their own request boundaries. 
+The proposed download may cover a larger area or time interval than the original query because repositories impose their own request requirements. 
 
 ### User decisions
 | Decision | Result |
@@ -131,33 +110,9 @@ Coverage describes how much of the requested space and time POLARIS could answer
 
 For `find-time` and `find-area`, coverage is evaluated before applying the filter. A query may have complete coverage and return no matching values.
 
-### Query log
-POLARIS records accepted queries in the following file.
-
-```text
-storage/data/query_log.jsonl
-```
-
-Each line contains a JSON record describing the query submission.
-
-| Information | Description |
-|---|---|
-| Job ID | Unique query identifier |
-| Submission time | UTC time when the request was accepted |
-| Client | Web interface, CLI, or API |
-| Owner | Owner label associated with the job |
-| Query | Requested data and operation |
-| Outputs | Requested result formats |
-
-The query log persists after temporary query results expire. Access tokens, result downloads, and status checks are excluded.
-
 ### Query monitor
 
-The query monitor uses previous queries to evaluate how effectively POLARIS uses its storage. It answers three main questions.
-
-* Which stored resolutions are useful for answering queries?
-* Which missing observations would benefit previous queries?
-* Which products could be removed if storage exeeds its configured limit?
+The query monitor uses previous queries to evaluate how effectively POLARIS uses its storage. It tracks which stored resolutions are most used, missing observations, and unused products based on all queries.
 
 Recent queries are weighted more than older queries. By default, a query submitted 30 days ago receives half the weight of a query submitted today.
 
@@ -192,24 +147,7 @@ Review the proposed changes before approving them.
 
 Replace `REVIEWED_ID` with the identifier from the reviewed proposal.
 
-POLARIS checks that the storage contents, query workload, and configuration still match the proposal before applying it.
-
 Applying a proposal can remove stored products and download additional data. Generating a proposal leaves the managed storage unchanged.
-
-### Configuration
-
-The query monitor uses the `access` section of `config.yaml`.
-
-```yaml
-access:
-  total_storage_bytes: null
-  storage_limit_percent: 75
-  download_limit_percent: 10
-  query_download_limit_percent: 20
-  half_life_days: 30
-```
-
-See [Storage and download limits](../storage/README.md#storage-and-download-limits) for the meaning of these parameters.
 
 ### Temporary results
 
@@ -219,8 +157,3 @@ storage/data/tmp/query_results/
 ```
 
 Results expire after 10 minutes by default. The server performs cleanup during normal operation and at startup.
-
-To preview expired output cleanup, run the following command.
-```bash
-.venv/bin/python -m polaris.services.cleanup --dry-run
-```
