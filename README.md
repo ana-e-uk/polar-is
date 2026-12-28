@@ -1,74 +1,157 @@
 # POLARIS
 
-POLARIS is a software layer that manages data for polar scientists.
+POLARIS is a data management system for polar scientists. It provides a common interface for exploring and querying climate datasets from multiple repositories.
 
-With POLARIS, you can explore climate datasets without going through the download process of remote repositories.
+POLARIS manages data downloads, storage, and aggregation so users can focus on analyzing the data.
 
-* Web interface: https://iharpv.cs.umn.edu.
-* Command-line interface [setup](#command-line-interface-setup)
-* Supported queries [list](#supported-queries)
-* Available data [citations](#citations-for-data-in-polaris)
+Access POLARIS through the University of Minnesota server using either interface.
 
+* [Web interface](https://iharpv.cs.umn.edu) -- interactively explore, visualize, and download data.
 
-Additional documentation:
+* [Command-line interface](#command-line-interface-setup) -- submit queries and download plots and data directly to your computer.
+
+<!-- * Supported queries [list](#supported-queries)
+* Available data [citations](#citations-for-data-in-polaris) -->
+
+<!-- Additional documentation:
 * [General overview](DEV_docs.md) - outlines POLARIS pipeline, defines terms used throughout code.
     * [Storage](storage/README.md) - implementation details.
     * [API](api/README.md) - describes web and command-line interface.
 * [Create a local version of POLARIS](#create-a-local-version-of-polaris) instructions.
-* [Publications](#publications) related to POLARIS.
+* [Publications](#publications) related to POLARIS. -->
 
-## Command-line interface setup
-1. Download this repository to install command-line interface.
+## Overview
+
+POLARIS uses locally stored data to answer queries, favoring pre-aggregated data to minimize computation time. If observations are missing, POLARIS can request your approval to download them from their original repository.
+
+POLARIS organizes stored data to reduce the amount of information read for each query.
+
+* **Buckets** divide the Earth into geographic regions to narrow spatial searches.
+
+* **Partitions** divide datasets into smaller files by space and time.
+
+* **Hierarchy levels** store precomputed versions of the data at different spatial and temporal resolutions.
+
+See the [system overview]() for more information.
+
+
+## Web interface
+
+Open the [POLARIS Data Explorer](https://iharpv.cs.umn.edu).
+1. **Explore available data.** Click **Available data** to view stored datasets, variables, geographic coverage, and time intervals.
+2. **Select a dataset and variable.** Provide any additional parameters required by the dataset, such as measurement height or region.
+3. **Select a region.** Click **Draw region** and draw a rectangle on the map, or enter its geographic bounds.
+4. **Select a time interval.** Enter the start and end dates.
+5. **Configure the query.** Choose the spatial resolution, temporal resolution, function, and aggregation method.
+6. Click **Run query.**
+
+If data outside POLARIS storage are required, POLARIS displays the proposed download and its estimated size before proceeding.
+
+You can pin plots to compare results from multiple queries. Use the **NetCDF** links under **Downloads** to save the returned data.
+
+
+## Command-line interface
+
+The POLARIS command-line interface (CLI) connects to the same server as the web interface. You can use it without maintaining a local copy of the climate datasets.
+
+### Install
+Requires Python 3.12 or newer and Git.
 ```bash
 git clone https://github.com/ana-e-uk/polar-is.git
 cd polar-is
+
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ```
 
-2. Connect to the default (University of Minnesota Data Management Lab) server.
+### Connect to POLARIS
 ```bash
-.venv/bin/polar-is \
-  --output ./polar-is-results
+.venv/bin/polar-is --output ./polar-is-results
 ```
 
-Run `help` or `?` to see a list of commands. See command-line [docs](api/documentation/command-line.md) for more information.
+By default, the CLI connects to the University of Minnesota server. The `--output` option specifies where files will be downloaded.
+
+### Submit a query
+Use `catalog` to view supported repositories, datasets, and variables.
+```text
+Polar-is $ catalog
+```
+
+Create a data object that describes the data you want to explore.
+```txt
+Polar-is $ data_object temp copernicusclimatedatastore era5_single_level 2m_temperature 2025-01-01 2025-01-31 Day 65 70 -50 -40 2 mean
+```
+
+Use the data object to generate plots or download data.
+
+```text
+Polar-is $ plot temp timeseries
+Polar-is $ plot temp heatmap
+Polar-is $ download temp
+```
+
+The first two commands download PNG plots. The last command downloads a NetCDF file containing the selected data. 
+
+Enter `help` or `?` to list available commands.
+
+See the [CLI documentation]() for the complete syntax and additional examples.
 
 ## Supported queries
-A query can be made using the CLI and the web interface.
 
-Select one dataset, its required parameters and a canonical variable. POLARIS
-chooses the coarsest stored products that can answer the operation correctly
-and resamples finer cells where needed. If some data are unavailable, review
-the proposed provider request before downloading. You can also use available
-results alone or explicitly allow labelled coarse estimates. See the
-[access policy and query monitor](storage/README.md#query-access).
+POLARIS supports five query functions through the web interface and CLI.
 
-**Functions:**
+| Function | Description | Example |
+|---|---|---|
+| `timeseries` | Aggregates values across the selected region for each timestamp. | How did Greenland's average temperature change throughout January? |
+| `heatmap` | Aggregates values across the selected time interval for each spatial cell. | Where was the average temperature highest in January? |
+| `find-time` | Returns timestamps whose aggregated values satisfy a condition. | On which days did the regional mean temperature exceed 273.15 K? |
+| `find-area` | Returns spatial cells whose aggregated values satisfy a condition. | Where did the monthly mean temperature fall below 260 K? |
+| `get-data` | Returns the selected spatial and temporal data at the requested resolution. | Download daily temperature observations for Greenland. |
 
-| Function | Result |
-|---|---|
-| `get-data` | Selected time × space data |
-| `timeseries` | Spatially collapses the region; one value per timestamp |
-| `heatmap` | Temporally collapses the interval; one value per cell |
-| `find-time` | Only passing timestamps and values |
-| `find-area` | Only passing cell coordinates and values |
+### Query parameters
+| Parameter | Description | Examples |
+|---|---|---|
+| Repository | Organization providing the dataset | Copernicus Climate Data Store |
+| Dataset | Collection of observations | ERA5, CARRA, Combined |
+| Variable | Physical quantity being measured | 2 m temperature, snowfall, surface pressure |
+| Dataset parameters | Additional information identifying the observations | Height, region |
+| Region | Geographic area of interest | Greenland, Northern Hemisphere |
+| Time interval | Start and end of the requested period | January 1–31, 2025 |
+| Spatial resolution | Size of the requested spatial cells | Source resolution, 2×, 4× |
+| Temporal resolution | Interval represented by each timestamp | Source, hour, day, month, year |
+| Function | Operation performed on the data | Heatmap, timeseries |
+| Aggregation method | Method used to summarize values | Mean, minimum, maximum, sum |
+| Predicate and threshold | Condition for find queries | `> 273.15`, `<= 260` |
 
-| **Query parameter** | **Example** |
-|---|---|
-| Variable | 2 meter temperature, sea surface temperature, surface pressure, snowfall, ice temperature layer, ... |
-| Region | [min lat, max lat, min lon, max lon], Northern hemisphere [0,90,-180,180], Greenland [], ... |
-| Time interval | (2000, 2025), (1940-1995), (September 2005, March 2006), March 12, 1976, ... |
-| Region coarseness | also resolution: coarseness factor 1 (*source* resolution), coarseness factor 2, ... |
-| Time unit | Source, Hour, Day, Month, Year |
-| Function | heatmap, timeseries, ... |
-| Aggregation method | mean, sum, max, min |
-| Dataset | ERA5, CARRA, Combined |
-| Dataset parameters when applicable | height, region |
-| Repository if ambiguous | Copernicus Climate Data Store |
-| Predicate and threshold for find queries | > 281, ≤ 275 |
+Spatial coarseness is relative to the original dataset resolution. For example, ERA5 has a native resolution of $0.25^{\circ}$. A coarseness factor of 2 produces $0.5^{\circ}$ cells, and a factor of 4 produces $1^{\circ}$ cells.
 
-## Citations of data in POLARIS
+All time intervals use UTC.
+
+## Avaliable datasets
+
+POLARIS currently defines the following datasets.
+
+| Dataset | Repository | Native spatial resolution | Temporal sampling | Variables |
+|---|---|---|---|---|
+| ERA5 Single Levels | Copernicus CDS | 0.25° | Hourly | Temperature, surface pressure, snowfall, precipitation, sea surface temperature, and others |
+| CARRA Height Levels | Copernicus CDS | 2.5 km | Three-hourly analysis | Temperature and pressure at selected heights |
+| EMSST | NOAA NCEI | 0.25° | Daily | Sea surface temperature |
+| WHOI Climate Data Record | NOAA NCEI | 0.25° | Three-hourly | Sea surface temperature |
+| Combined | POLARIS | 0.25° by default | Daily | Variables shared by compatible datasets |
+
+The datasets and variables defined in POLARIS may have different amounts of data in storage. Open **Available data** in the web interface to check the coverage of the connected server.
+
+### Combined dataset
+
+POLARIS can combine observations of the same physical variable from multiple datasets. 
+
+It places compatible observations on a common spatial grid and computes a weighted mean wherever sufficient observations from at least two distinct datasets available.
+
+For example, a Combined sea surface temperature query can use overlapping observations from multiple climate datasets.
+
+### Data citations
+
+When using data obtained by POLARIS, cite the original datasets and identify the subset used in your analysis.
 
 *NOAA Climate Data Record (CDR) of Sea Surface Temperature - WHOI, Version 2*
 
@@ -90,56 +173,23 @@ results alone or explicitly allow labelled coarse estimates. See the
 
     Hersbach, H., Bell, B., Berrisford, P., Biavati, G., Horányi, A., Muñoz Sabater, J., Nicolas, J., Peubey, C., Radu, R., Rozum, I., Schepers, D., Simmons, A., Soci, C., Dee, D., Thépaut, J-N. (2023): ERA5 hourly data on single levels from 1940 to present. Copernicus Climate Change Service (C3S) Climate Data Store (CDS), DOI: 10.24381/cds.adbb2d47 (Accessed on 07-02-2026)
 
+## Additional documentation
 
-## Create a local version of POLARIS
-Create a copy of POLARIS to manage the data in your local storage.
-
-1. Download this repository and install `polar-is` with Python 3.12 or newer.
-    ```bash
-    git clone https://github.com/ana-e-uk/polar-is.git
-    cd polar-is
-    python3 -m venv .venv
-    .venv/bin/python -m pip install -e .
-    .venv/bin/python -m pip check
-    ```
-
-2. Prepare a management policy and local manifest or Copernicus request using the
-   [v1 ingestion guide](storage/README.md). The [default policy](storage/README.md#configure-ingestion)
-   stores native factor-1 observations for the current UTC calendar year and
-   coarser products for every year. Start with a fresh storage root. The driver
-   creates the configured directories. Existing stores from earlier layouts must
-   be kept separate.
-3. Optionally [estimate ingestion time and storage](storage/README.md#estimate-time-and-storage-before-ingestion).
-   Run the ingestion driver with your own input paths.
-
-   ```bash
-   .venv/bin/python -m storage.ingest_data.ingest_data --data-to-manage ./data_to_manage.json --downloaded-manifest ./local.jsonl
-   ```
-
-4. After a successful ingestion, Polaris automatically combines compatible
-   overlapping sources on the configured target grid. See the
-   [combination guide](storage/README.md#automatic-combination) for coverage
-   rules and how to retry this step independently.
-
-Like the POLARIS you can access online or through a CLI, a local POLARIS will:
-- Pre-compute coarser spatial and temporal resolutions to speed-up common queries like heatmaps, timeseries, and filter queries. 
-- Ingest locally available data described by the downloaded-data manifest.
-- Provide a CLI and interface to explore your data.
-    - *Connect to Local server:*
-    ```bash 
-    .venv/bin/polar-is --server http://127.0.0.1:8000 --output ./polar-is-results
-    ```
-
+| Documentation | Description |
+|---|---|
+| [System overview](DEV_docs.md) | Main components, configuration, and development |
+| [API](api/README.md) | Web interface, CLI, and server communication |
+| [Query management](polaris/README.md) | Query processing, downloads, and monitoring |
+| [Storage](storage/README.md) | Data organization, ingestion, and aggregation |
 
 ## Publications
-**POLARIS data infrastructure paper:**
+**POLARIS data infrastructure**
 - Yuchuan Huang, Ana Elena Uribe, Youssef Hussein, Kareem Eldahshoury,
 Grant Ogren, Mohamed F. Mokbel. Polaris: An Interactive and Scalable
-Data Infrastructure for Polar Science. PVLDB, 18(11): 4644 - 4652, 2025.
-doi:10.14778/3749646.3749719
+Data Infrastructure for Polar Science. PVLDB, 18(11): 4644 - 4652, 2025. doi:10.14778/3749646.3749719
 - Artifacts: https://github.com/iharp3/Polaris-VLDB2025
 
-**POLARIS updated shared index:**
+**Shared index for heterogeneous polar datasets**
 - Ana Elena Uribe and Mohamed F. Mokbel. 2026. A Shared Index for Het-
 erogeneous Polar Datasets. In The 34th ACM International Conference on
 Advances in Geographic Information Systems (SIGSPATIAL ’26), Novem-

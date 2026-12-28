@@ -1,265 +1,398 @@
-# POLAR-IS storage details
+# POLAR-IS storage
 
-## Storage overview
+POLARIS orgainzes environmental data so queries can retrieve observations efficiently across different datasets, geographic regions, time intervals, and resolutions.
 
-**`bucket_lookup.py`** maps buckets to grids.
+During ingestion, POLARIS standardizes incoming observations, precomputes selected aggregates, and stores the resulting products in spatial and temporal partitions.
 
-**`catalog.py`** describes the grid catalog.
+During query processing, POLARIS uses metadata and geographic indexes to identify which partitions contain the required information.
 
-**`grid_topology.py`** helpers for working with grids.
+## Storage concepts
 
-**`space_containers.py`** defines buckets.
+### Repositories and datasets
+In this documentation, a **repository** is an organization or service that provides environmental data. A **dataset** is a collection of observations available through that repository.
 
+For example, Copernicus Climate Data Store provides both ERA5 and CARRA.
 
-## Ingest data
+A **dataset variant** identifies a dataset together with its additional parameters. CARRA temperature at 15 m in the eastern domain and CARRA temperature at 30 m in the eastern domain represent different variants.
 
-### Estimate time and storage before ingestion
+### Variables
+A variable identifies a physical quantity, such as temperature, pressure, or precipitation.
 
-Run from the project root. This reads coordinates and file metadata without loading
-the observation field, contacting a provider or writing to the store.
+Different repositories may use different names for the same quantity. POLARIS uses a **canonical variable name** to provide a consistent representation across datasets.
 
-```bash
-.venv/bin/python -m storage.ingest_data.estimate --grid era5 --file ~/Downloads/2m_temperature_2025.nc
-.venv/bin/python -m storage.ingest_data.estimate --grid carra-east --file ~/Downloads/2m_temperature_carra_2025_east.nc
+| Source variable | Canonical variable |
+|---|---|
+| `t2m` | `2m_temperature` |
+| `sst` | `sea_surface_temperature` |
+| `sp` | `surface_pressure` |
+| `tp` | `total_precipitation` |
+
+These mappings are defined in `config.yaml` under `name_docs`.
+
+### Data girds
+A **data grid** defines the geographic locations of a dataset's spatial cells.
+
+POLARIS supports datasets with different grid structures. ERA5 uses regular latitude/longitude grid, while CARRA uses a projected grid.
+
+A **canonical gird** represents the full spatial domain of a dataset. Observaitons covering smaller regions retain their positions within that grid.
+
+This allows POLARIS to align overlapping downloads and conbine observations received at different itmes.
+
+### Buckets
+A **bucket** is a geographic region used to narrow spatial searches across datasets.
+
+POLARIS divides the Earth into a common latitude/longitude grid. Each dataset maintains a lookup that maps these geographic buckets to the corresponding portions of its own data grid.
+
+The default bucket configuration is defined in `config.yaml`.
+```yaml
+container_grid:
+  lon_min: 0
+  lat_min: -90
+  lon_size: 60
+  lat_size: 30
 ```
 
-For a prospective full-grid file, give its compressed size in bytes, the first
-UTC timestamp and the number of consecutive timestamps. For example, estimate
-one week of hourly ERA5 with a previously registered grid.
+This configuration creates geographic buckets spanning $60^{\circ}$ of longitude and $30^{\circ}$ of latitude. 
 
-```bash
-.venv/bin/python -m storage.ingest_data.estimate --grid era5 --bytes 250000000 --start 2025-01-01 --samples 168 --reuse-grid
+When a user selects a region, POLARIS identifies the overlapping buckets and uses their lookup records to locate candidate data. 
+
+### Partitions
+A **partition** is a physical NetCDF file containing a portion of a stored data product.
+
+Partitions divide products along two dimensions.
+* **Space.** Each partition covers a section of the dataset's grid.
+* **Time.** Each partition covers a calendar period determined by its temporal resolution.
+
+| Product resolution | Temporal partition |
+|---|---|
+| Source | Month |
+| Hour | Month |
+| Day | Month |
+| Month | Year |
+| Year | Year |
+
+A query covering a small area and a short interval can read the relevant partitons without opening the entire dataset.
+
+### Metadata
+The product index is stored in `metadata.jsonl`. Each line describes one stored partition and includes information used to locate it.
+
+| Metadata | Description |
+|---|---|
+| Dataset variant ID | Identifies the dataset and its parameters |
+| Variable | Canonical variable name |
+| Grid ID | Identifies the canonical spatial grid |
+| Spatial bounds | Section of the grid covered by the partition |
+| Temporal bounds | First and last timestamp labels |
+| Coarseness factor | Spatial resolution |
+| Temporal resolution | Time represented by each observation |
+| Relative path | Location of the NetCDF file |
+
+POLARIS searches this index before reading the observation files.
+
+### Storage hierarchy
+A **hierarchy level** is a combination of spatial and temporal resolutions.
+
+For example, hourly temperature at $0.25^{\circ}$, daily temperature at $0.5^{\circ}$, and monthly temperature at $1^{\circ}$ represent three hierarchy levels of the same ERA5 variable.
+
+POLARIS precomputes selected levels to reduce the work required by subsequent queries.
+
+**Spatial hierarchy** 
+
+Spatial resolution is expressed as a coarseness factor relative to the source grid.
+
+| Spatial level | Factor | ERA5 example | CARRA example |
+|---|---:|---:|---:|
+| `source` | 1 | 0.25° | 2.5 km |
+| `coarsen-2` | 2 | 0.5° | 5 km |
+| `coarsen-4` | 4 | 1° | 10 km |
+
+A factor of 2 groups neighboring cells into blocks of 2 × 2 source cells. A factor of 4 groups them into blocks of 4 × 4 source cells, with smaller blocks possible at grid boundaries.
+
+```text
+Source             Coarsen-2         Coarsen-4
+
+□ □ □ □
+□ □ □ □     →       □ □        →        □
+□ □ □ □             □ □
+□ □ □ □
 ```
 
-- An ERA5 or CARRA policy selects its canonical grid automatically. Without
-  a dataset policy, use `--grid era5` for the global quarter-degree grid,
-  including regional crops, or `carra-east` and `carra-west` for the respective
-  regional grids. A conflicting grid override fails validation. The default
-  cadences are 1H for ERA5 and 3H for CARRA. For another complete grid use
-  `--file` with `--cadence`. Supported cadences include `15MIN`, `30MIN`, `1H`,
-  `2H`, `3H`, `6H`, `12H`, `1D`, `1W`, `1MS` and `1YS`. Use `--variable t2m`
-  to select a field in a multi-variable NetCDF.
-- Supply `--policy path/to/one-record.json` to use the aggregation and levels
-  from one management record. The quick estimate assumes average temperature
-  and the default levels below when no policy is supplied.
-- `estimated_seconds` covers local ingestion. `estimated_added_bytes` counts
-  products, continuation files, shared geometry and indexes. The separate
-  `total_with_input_bytes` also includes one copy of the original input.
-  Use `--reuse-grid` when the canonical grid and buckets are already present.
-  The `levels` array shows each level's predicted size and calendar eligibility.
-  For a year-restricted level, `years` is the saved rule and `effective_years`
-  lists the UTC years it covers for this run. Historical files contribute zero
-  labels, files and bytes to the default native factor-1 product. Their input
-  processing, coarser products and daily continuation files still count.
-- The calculation assumes new coverage in fresh partitions. Sizes and times
-  are approximate, especially for different hardware, compression, variables
-  or sparse crops. File size alone cannot tell how many observations an archive
-  contains. File mode sees gaps, while prospective mode assumes a continuous
-  time series. The estimate excludes rewrites, cross-dataset combination,
-  network time, temporary space and cached query outputs. It does not change
-  storage or download limits.
+Supported factors are defined in `config.yaml`.
 
-See the [offline integration report](../tests/integration/REPORT.md) for the
-measurements, calibration assumptions and reproduction commands.
+**Temporal hierarchy**
 
-### Measure an incremental rewrite
+Temporal aggregation groups observations into calendar intervals.
 
-For one local file, preview the actual change to an existing store. Use a single
-local management record with the repository, dataset, variable, parameters,
-spatial resolution, cadence and aggregation. Leave out `remote` and `file_paths`.
+| Temporal level | Description |
+|---|---|
+| `source` | Original observation timestamps |
+| `hour` | One value per hour |
+| `day` | One value per UTC day |
+| `month` | One value per calendar month |
+| `year` | One value per calendar year |
 
-```bash
-.venv/bin/python -m storage.ingest_data.estimate --preview --file ./continuation.nc --policy ./one-record.json
-```
+POLARIS generates calendar levels that are coarser than the source sampling interval.
 
-This runs source ingestion against temporary copies of the live indexes and
-partitions. Hard links share unchanged files. Polaris writes replacements to
-the temporary store, measures the change, then discards it. It preserves the
-input file, queued downloads and published store. The preview needs temporary
-disk space and can take about as long as ingestion. It excludes the subsequent
-combination run. Use the quick estimate above for planning without reading the
-observations.
+For example, hourly ERA5 data can produce daily, monthly, and yearly aggregates. Three-hourly CARRA observations cannot produce exact hourly observations.
 
-Both preview and actual ingestion report `managed_bytes_before`,
-`managed_bytes_after` and signed `storage_delta_bytes`. Actual ingestion
-includes the automatic combination pass. A partition growing from 10 MB to
-12 MB adds 2 MB to managed storage. Replaying identical data can add zero
-bytes. The compressed size can also shrink.
+#### Default hierarchy levels
+When an ingestion policy omits levels, POLARIS uses the following defaults.
 
-### Configure ingestion
-
-Create `data_to_manage.json` with one record per source variable. A single object,
-a list or an object containing a `records` list is accepted.
-
-Omit `levels` to use these defaults for a managed variable. Set `aggregation`
-explicitly. An explicit list selects the desired levels instead. Previously
-registered levels persist until an approved removal.
-
-| Time resolution | Spatial factors | Applicable observation years |
+| Temporal resolution | Spatial factors | Observation years |
 |---|---|---|
-| Source cadence | 1 | Current UTC calendar year |
-| Source cadence | 4 | All |
-| Hourly | 2 | All |
-| Daily | 2 | All |
-| Monthly | 1, 4 | All |
-| Yearly | 2, 4 | All |
+| Source | 1 | Current UTC calendar year |
+| Source | 4 | All years |
+| Hour | 2 | All years, when applicable |
+| Day | 2 | All years, when applicable |
+| Month | 1, 4 | All years, when applicable |
+| Year | 2, 4 | All years, when applicable |
 
-Only calendar intervals strictly longer than the source interval are generated
-by default. A 30-minute source gets hourly products. An hourly or two-hourly
-source starts with daily rollups. A weekly source starts with monthly rollups.
-An explicit request for a finer cadence than the source fails validation.
-An equal cadence maps to `source` **at the specified spatial factor**.
-For hourly ERA5, `hour` and `source` at factor 4 share one product. Neither
-provides factor-1 pixels for a native grid query.
 
-Polaris saves the native level as `{"space":"source","time":"source","years":["current"]}`.
-Ingestion and estimation each read the UTC year once per run and compare it
-with the timestamps in the file. For example, a December 2025 to January 2026
-file ingested in 2026 produces native factor-1 data only for January. Both
-months contribute to the other levels. Incomplete days can keep pending
-samples for continuation.
+### Ingestion aggregation
+Each managed variable has an aggregation policy describing how its observations should be combined when creating coarser products.
 
-The rule advances on January 1 without a restart. Previously written products
-stay in storage until an approved removal. A historical replay can correct
-previously retained native cells. Extending native coverage needs an eligible
-year. To retain an additional year, use `"years":["current",2025]`.
-Approving a native factor-1 download extends a restricted policy to all years
-in the query. Only gaps are requested, subject to provider file boundaries.
-Omitting `years` on an explicit native level retains all supplied years.
+| Policy | Behavior | Examples |
+|---|---|---|
+| `average` | Averages valid observations over time and accounts for cell area across space | Temperature, pressure |
+| `accumulated` | Sums valid observations across time and space | Snowfall, total precipitation |
 
-The following example chooses three specific precipitation levels.
+Derived products retain information such as sums, weights, observation counts, and extrema. This information allows POLARIS to combine aggregates correctly during subsequent queries.
 
+### Query aggregation
+A query specifies how the requested data should be summarized.
+
+```text
+mean
+min
+max
+sum
+```
+
+## Data ingestion
+Ingestion adds observations to the POLARIS data store.
+
+Data can come from existing local files or from a supported external repository.
+
+```text
+                  data_to_manage.json
+                           │
+              ┌────────────┴────────────┐
+              │                         │
+        Local manifest           Remote download
+              │                         │
+              └────────────┬────────────┘
+                           │
+                   Downloaded files
+                           │
+                       Validation
+                           │
+                    Standardization
+                           │
+                      Aggregation
+                           │
+                 Partitions and metadata
+                           │
+                   Dataset combination
+```
+
+| Stage | Purpose |
+|---|---|
+| Selection | Identify which variables, observations, and hierarchy levels to manage |
+| Acquisition | Locate local files or retrieve data from a repository |
+| Validation | Check the grid, timestamps, variables, units, and available disk space |
+| Standardization | Convert incoming observations to common POLARIS conventions |
+| Aggregation | Compute the selected spatial and temporal hierarchy levels |
+| Storage | Write partitions and update catalogs and indexes |
+| Combination | Update compatible Combined products |
+
+### 1. Define management policy
+Create a `data_to_manage.json` file describing the data POLARIS should manage.
+
+The file accepts a single JSON object, a list of objects, or an object containing a records list.
+
+Example management policy for ERA5 temperature.
 ```json
 {
   "repository": "copernicusclimatedatastore",
   "dataset": "era5_single_level",
-  "variable": "tp",
+  "variable": "t2m",
   "spatial_resolution": 0.25,
   "temporal_resolution": "1H",
   "additional_parameters": {},
-  "aggregation": "accumulated",
+  "aggregation": "average"
+}
+```
+**Management parameters**
+| Parameter | Required | Description |
+|---|---|---|
+| `repository` | Yes | Registered repository identifier |
+| `dataset` | Yes | Registered dataset identifier |
+| `variable` | Yes | Source variable name recognized by the dataset mapping |
+| `spatial_resolution` | Yes | Native spatial resolution |
+| `temporal_resolution` | Yes | Native temporal sampling interval |
+| `additional_parameters` | Yes | Parameters identifying the dataset variant, or `{}` |
+| `aggregation` | Yes | `average` or `accumulated` |
+| `levels` | No | Hierarchy levels to retain |
+| `remote` | No | Instructions for retrieving observations from a provider |
+
+Include `levels` to select which products should be stored.
+```json
+{
+  "repository": "copernicusclimatedatastore",
+  "dataset": "era5_single_level",
+  "variable": "t2m",
+  "spatial_resolution": 0.25,
+  "temporal_resolution": "1H",
+  "additional_parameters": {},
+  "aggregation": "average",
   "levels": [
-    {"space": "source", "time": "day"},
-    {"space": "coarsen-2", "time": "day"},
-    {"space": "coarsen-4", "time": "year"}
+    {
+      "space": "source",
+      "time": "source",
+      "years": ["current", 2025]
+    },
+    {
+      "space": "coarsen-2",
+      "time": "day"
+    },
+    {
+      "space": "coarsen-4",
+      "time": "month"
+    }
   ]
 }
 ```
+This policy retains the following products.
+- Native observations for 2025 and the current UTC year.
+- Daily observations at 0.5° resolution.
+- Monthly observations at 1° resolution.
 
-Create `local.jsonl` with a JSON object per line. Use absolute file paths. Multiple files in one row must be adjacent in time and describe the same grid and units.
+### 2. Provide the source data
 
+**Local files.** Create a JSON Lines file named `local.jsonl` with one record per line.
+
+```text
+{"repository":"copernicusclimatedatastore","dataset":"era5_single_level","variable":"t2m","spatial_resolution":0.25,"temporal_resolution":"1H","additional_parameters":{},"file_paths":["/absolute/path/2m_temperature_2025.nc"]}
+```
+The dataset identifiers must match the management policy.
+
+Each record specifies the files containing the observations. Multiple files in the same record must share a grid and units and be adjacent in time.
+
+**Remote repository.** Install the optional remote download dependencies.
+```bash
+.venv/bin/python -m install -e '.[remote]'
+```
+
+Configure the provider credentials outside the project repository and accept the applicable dataset terms.
+
+Add a `remote` object to the management record.
 ```json
-{"repository":"copernicusclimatedatastore","dataset":"era5_single_level","variable":"tp","spatial_resolution":0.25,"temporal_resolution":"1H","additional_parameters":{},"file_paths":["/absolute/path/precipitation.nc"]}
+"remote": {
+  "start": "2025-01-01",
+  "end": "2025-01-31",
+  "coordinates": [-50, -40, 65, 70]
+}
+```
+### 3. Estimate time and storage before ingestion
+Estimate the ingestion cost of a local NetCDF file
+```bash
+.venv/bin/python -m storage.ingest_data.estimate \
+  --grid era5 \
+  --file ~/Downloads/2m_temperature_2025.nc
 ```
 
-Run from the project root.
+For CARRA, select the appropriate domain.
+```bash
+.venv/bin/python -m storage.ingest_data.estimate \
+  --grid carra-east \
+  --file ~/Downloads/2m_temperature_carra_2025_east.nc
+```
+
+The estimator reads file informration and coordinates without loading the data or modifying the managed storage.
+
+| Output | Meaning |
+|---|---|
+| `input_bytes` | Size of the original file |
+| `estimated_added_bytes` | Estimated additional managed storage |
+| `total_with_input_bytes` | Estimated managed storage plus one copy of the input |
+| `estimated_seconds` | Estimated local ingestion time |
+| `levels` | Predicted storage and observation counts for each hierarchy level |
+
+Use --policy to estimate a specific management policy and --reuse-grid when the canonical grid and bucket lookup are already registered.
+
+### 4. Run ingestion
+From the project root, ingest the local files using the management policy and manifest.
 
 ```bash
-.venv/bin/python -m storage.ingest_data.ingest_data --data-to-manage ./data_to_manage.json --downloaded-manifest ./local.jsonl
+.venv/bin/python -m storage.ingest_data.ingest_data \
+  --data-to-manage ./data_to_manage.json \
+  --downloaded-manifest ./local.jsonl
 ```
 
-The default management file is `storage/data/data_to_manage.json`.
-
-Set all variant parameters, including height and region when relevant. A new variable requires a mapping in `name_docs`. Each variant and canonical variable has fixed aggregation, native resolution and units. The persisted list of levels can grow.
-
-To add hourly storage to a daily policy, supply the hourly observations and include `{"space":"source","time":"hour"}` in the request's `levels`. Polaris unions the requested levels with those in the catalog, including requests sharing a download.
-
-### Remote Credentials
-
-Install the optional adapters and configure the remote repository credentials.
-* For example: the Copernicus Climate Data Store client expects your credentials outside the project repository, and you must accept applicable dataset terms at the provider.
+For remote acquisition, run the same driver with management policy containing `remote` instructions.
 
 ```bash
-.venv/bin/python -m pip install -e '.[remote]'
-.venv/bin/python -m storage.ingest_data.ingest_data --data-to-manage ./data_to_manage.json
+.venv/bin/python -m storage.ingest_data.ingest_data \
+  --data-to-manage ./data_to_manage.json
 ```
 
-To request data remotely: add `remote` object to a policy record `"remote": {"start":"2020-02-28","end":"2020-03-01","coordinates":[10,12,70,72]}`
-* Days are inclusive UTC
-* Coordinates: west, east, south, north
+New observations can be added to an existing dataset without rebuilding the entire store. 
 
+If ingestion stops after a complete standardized checkpoint has been created, correct the underlying problem and resume aggregation.
 
-### Data hierarchy and ingestion overview
+```bash
+.venv/bin/python -m storage.ingest_data.ingest_data --resume
+```
 
-* Spatial `source` means factor 1. Other factors use `coarsen-N` from the configured supported factors.
-* Temporal `source` preserves the native timestamps. Hour, day, month and year are calendar levels generated if they are coarser than the native cadence.
-* A **day** groups UTC timestamp labels from 00:00 inclusive to the next 00:00 exclusive. Month and year boundaries follow the same convention. Polaris reads Gregorian provider timestamps as UTC and converts explicit offsets before assigning labels to periods or retention years. The timestamp determines membership even for accumulated fields. Weekly observations keep their weekday and time, so a complete month can contain four or five labels.
-* `average` uses equal weights across time and canonical cell areas across space. `accumulated` sums valid observations across both dimensions. All-missing support yields a missing result.
-* Adding to data in storage must match the variant, units, cadence, timestamp phase and canonical grid.
-* Variables share a full grid per dataset domain. An ERA5 crop uses global quarter-degree indices. CARRA uses the full east or west regional grid. For other local crops supply the same full `grid_template` in every manifest record. Projected crops also need native `grid_y_start` and `grid_x_start`.
-* A source position `(y, x)` belongs to `(y // N, x // N)` at `coarsen-N`.
-* A download can replace observations at its own resolution. Complete coarser cells stay unchanged. A new coarse estimate records the fraction of native positions acquired. Once complete inputs cover that cell, Polaris replaces the partial estimate. Intermediate partial updates leave it alone.
-* A daily estimate requires all points per position (e.g. 24 hourly or eight three-hourly). A month or year requires each expected day or native calendar label. Unfinished cells keep temporary samples for overlap replacement until the day is complete.
-* Scientific NaNs count as acquired labels and remain excluded from numerical sums, weights and extrema.
-* Factor-1 Source products store the original field. Derived products store weighted sums and weights or sums and counts, along with native extrema. Combined products also include the maximum contributor count.
-* `--disk-space-multiplier` sets the size limit for data ingestion.
-* If an aggregation fails but has a complete standardized checkpoint, fix and retry with `.venv/bin/python -m storage.ingest_data.ingest_data --resume`.
+## Dataset combination
+POLARIS can combine observations from multiple datasets that measure the same physical variable.
 
+For each day, POLARIS identifies compatible observations, checks their coverage, transforms them to a common target grid, and calculates a weighted mean. 
 
-### Key ingestion functions
+The default configuration is defined under combined_dataset in `config.yaml`.
 
-| Function | Purpose |
-|---|---|
-| `ingest_data.check_data` | Checks the grid, variable policy and timestamp consistency before consuming queued files. |
-| `windows.bucket_parts` | Selects fixed, nonoverlapping tiles and the part of the crop inside each one. |
-| `incremental.ingest_batch` | Groups source observations by tile and month before deriving products. |
-| `incremental._update_support` | Merges unfinished days and tracks revisions only for changed daily inputs. |
-| `incremental.publish_calendar` | Builds daily, monthly and yearly estimates from temporally complete native cells. |
-| `product_partitions._merge_cells` | Updates native peers, fills gaps and promotes partial estimates when complete. |
-| `hierarchy.spatial_coverage_percent` | Computes the acquired percentage from the indexed grid bounds and optional counts. |
-| `combine_data._combine` | Checks the combination policy and daily revisions to skip unchanged days. |
+| Parameter | Default | Purpose |
+|---|---|---|
+| `enabled` | `true` | Enable automatic combination |
+| `target_dataset` | `era5_single_level` | Define the target grid |
+| `temporal_resolution` | `1D` | Define the base temporal resolution |
+| `minimum_daily_coverage` | `0.75` | Minimum daily observation coverage |
+| `regridding_method` | `bilinear` | Regrid averaged variables |
+| `accumulated_regridding_method` | `conservative` | Regrid accumulated variables |
+| `default_weight` | `1.0` | Default contribution weight |
+| `weights` | `{}` | Dataset-specific weight overrides |
+| `levels` | Configured list | Hierarchy levels to store for Combined data |
 
-### Storage and recovery
+Combination runs automatically after successful source ingestion. 
 
-| Path under the configured data root | Content |
-|---|---|
-| `catalogs/datasets.jsonl` | Variant identity and canonical variable policies |
-| `catalogs/grids.jsonl` and `catalogs/grids/` | Full canonical grids, mapping and area |
-| `bucket_lookup/` | Geographic bucket to native grid windows |
-| `products/` and `metadata.jsonl` | Selected NetCDF partitions and product index |
-| `support/series.jsonl` and `support/<series_id>/` | Acquired labels, daily revisions, monthly statistics and unfinished observations |
-| `tmp/standardized/` | Checkpoint for the current batch |
-| `query_log.jsonl` | Existing accepted-query log |
-
-
-### Automatic combination
-
-With `combined_dataset.enabled` (the default), a successful ingestion or
-`--resume` automatically starts a data combination run. At each position and day, a weighted mean requires at least two distinct datasets providing the same variable with compatible units, aggregation and physical selectors. Overlapping regions of one dataset count once. The default threshold is 75% of each dataset’s expected daily observations. A location with enough acquired labels but insufficient valid values stays missing. The target grid can exist independently of observations on that grid.
-
-To retry a failed combination, resolve the error and run
+To retry combination independently, run the following command.
 
 ```bash
 .venv/bin/python -m storage.ingest_data.combine_data
 ```
 
-## Query access
+## Query planning and execution
+The query system determines which stored observations are necessary to answer a request.
 
-The CLI and browser use the same [job API](../api/README.md#job-api).
-* `query_data/query_data.py` validates the dataset, variant parameters, variable, region and hierarchy.
-* `Source` uses the native cadence.
-* Time bounds select inclusive UTC labels.
-* A day starts at midnight and contains hourly labels 00 through 23. A month or year starts on its first day. Selecting a calendar label includes its entire period even if the end date names only the first day.
+### Query planning
+1. Identify requested data and spatial and temporal grid.
+2. Use bucket lookups and `metadata.jsonl` to locate candidate partitions.
+3. Check the actual observation coverage and select suitable hierarchy levels.
+4. Identify the remaining observations that require additional acquisition or estimation.
 
-### Query planning and execution
+The planner selects the coarsest available products that preserve the information needed by the request.
 
-1. Select requested cell centers inside the full domain. An entirely outside query returns no data. Expand candidate bucket windows to the edges of the selected cells and check actual labels and acquisition counts.
-2. Prefer complete coarse cells along the axis the operation collapses. A full day from a three-hourly source can end at 21:00 UTC. Check all native labels, including any timestamp offset. A finer replay leaves complete parent answers usable. Cross-level filtering by extrema requires evidence that the inputs still agree.
-3. Combine contiguous runs within each file. Average variables use valid observation counts and cell area. A daily mean with 12 valid hourly observations receives half the weight of a complete day at equal area. Accumulated variables use sums.
-4. For remaining gaps, check retained daily statistics and unfinished observations. A Combined query checks published Combined products and their retained summaries first. It can then combine eligible local sources for missing days without writing new products. A query naming a source stays on that source.
-5. Propose only missing inputs. Combined downloads require explicit entries in `access.combined_sources` and a possible second contributor at that position and time. ERA5 transfers whole UTC days and CARRA transfers whole domains. Recheck before download and plan again after ingestion.
+### Query execution
+The executor reads the selected portions of each partition, combines their values and aggregation statistics, and resamples observations when needed.
 
-Find queries return the passing values and their coordinates. For means and sums, filter comparisons treat differences within 64 times double-precision machine epsilon relative to the threshold as equal. This keeps rounding from changing matches after area weighting. Minima and maxima use direct comparisons.
+It then applies the requested function and produces the result.
 
-The NetCDF reader loads small fields in one call, uses a bounding slice for
-compact selections and groups sparse reads by compressed chunk. Tune
-`access.netcdf_reads` in `config.yaml`. To compare the strategies on temporary
-compressed files and check their numerical agreement, run
-`.venv/bin/python tests/benchmarks/benchmark_netcdf_reads.py`.
+The query manager handles additional downloads separately.
 
-### Storage and download limits
+See [Query management]() for approval decisions, coverage reportiong, and query monitoring.
 
-The defaults in `config.yaml` apply to the query service, monitor and ingestion.
+## Storage and download limits
+POLARIS uses configurable limits to manage disk usage and download sizes. 
 
 ```yaml
 access:
@@ -270,42 +403,45 @@ access:
   half_life_days: 30
 ```
 
-- With `total_storage_bytes: null`, Polaris computes the capacity of the filesystem containing the managed data directory. To reserve a specific allocation for Polaris, put its size in bytes here. For example, `100000000000` sets a 100 GB base for both calculations.
-- The storage limit is 75% of that total. Managed data include products, catalogs, indexes, support and regridding assets. Logs, temporary files and query results are excluded.
-- Interactive queries may download up to 20% of the total minus current managed bytes per approved batch. The monitor and ordinary ingestion use 10% of that same base. Optional `storage_bytes` and `download_bytes` ceilings can lower the limits.
-- The 30-day half-life controls query weighting only.
-- Polaris also checks actual filesystem free space before a provider request and before standardization. A configured allocation does not reserve disk space at the operating system level.
-- A retry reuses queued files without downloading them again. The `transfers.jsonl` log records file sizes.
-- Approval estimates managed storage from the provider rectangle, its native timestamps
-  and the final set of retained levels. Monthly transfers for the same variable and
-  rectangle are priced together so a complete year counts once. Shared grids are
-  charged once per domain. A separate transfer allowance uses eight bytes per
-  native observation plus 65,536 bytes per file. Compression and partition
-  rewrites make actual byte counts differ from these planning estimates.
+| Parameter | Description |
+|---|---|
+| `total_storage_bytes` | Total storage allocation. `null` uses the capacity of the filesystem containing the managed data |
+| `storage_limit_percent` | Maximum share of the allocation used by managed data |
+| `download_limit_percent` | Maximum share of remaining allocation available for an ordinary download batch |
+| `query_download_limit_percent` | Maximum share of remaining allocation available for an interactive query download |
+| `half_life_days` | Rate at which previous queries lose weight in the query monitor |
 
-### Query monitor
+For example, consider a 100 GB allocation with 50 GB of managed data.
 
-Run from the repository root and inspect the JSON before approving its exact ID. The plan includes the configured policy, calculated limits, current storage and projected download and storage sizes.
+| Limit | Calculation | Result |
+|---|---|---:|
+| Maximum managed storage | 75% of 100 GB | 75 GB |
+| Remaining managed storage allowance | 75 GB − 50 GB | 25 GB |
+| Ordinary download allowance | 10% of remaining 50 GB | 5 GB |
+| Interactive download allowance | 20% of remaining 50 GB | 10 GB |
 
-```bash
-.venv/bin/python -m polaris.services.query_monitor propose plan.json
-.venv/bin/python -m polaris.services.query_monitor apply plan.json --approve "REVIEWED_ID"
+## Changing the storage layout
+
+### Change geographic buckets.
+Edit `container_grid` in `config.yaml`.
+```yaml
+container_grid:
+  lon_min: 0
+  lat_min: -90
+  lon_size: 30
+  lat_size: 15
 ```
 
-The top-level `requests` list counts each provider file once. The approved `records` include all selected retention levels for each variable.
+Longitude size must divide $360^{\circ}$ exactly, and latitude size must divide $180^{\circ}$ exactly. The latitude origin must remain $-90^{\circ}$.
 
-Proposals use all valid logged queries, including unmet requests, with weight `2 ** (-age_days / half_life_days)`. The default half-life is 30 days. The monitor evaluates:
-* The actual levels used.
-* Missing downloads that can be added given remaining storage.
-* Combined products and each variable's last stored level.
+Changing these parameters requires regenerating the bucket lookup for every registered grid.
 
-### Changing storage
+### Change spatial partitions
+Spatial paratition boundaries are determined by `align_tiles()` in `storage/ingest_data/windows.py`.
 
-1. **Removal** deletes only the storage levels identified in an approved
-   monitor plan and updates their catalog entries. For example, a plan
-   could remove an hourly copy while keeping the daily product. The monitor
-   preserves support data used for future ingestion and combination.
-2. **Ingestion** checks the new files, converts them to Polaris conventions
-   and builds the requested storage levels.
-3. **Combination** recomputes affected Combined results from compatible
-   sources after source ingestion succeeds.
+The partitioning logic aligns tile boundaries with the supported coarseness factors and ensures that each native cell belongs to a single spatial partition.
+
+### Change temporal partitions
+Temporal partition boundaries are determined by `partition_periods()` in `storage/hierarchy.py`.
+
+Changing this function affects how new products are grouped into files. Existing files retain their previous layout until they are migrated or rebuilt.
