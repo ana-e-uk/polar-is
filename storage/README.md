@@ -271,7 +271,7 @@ This policy retains the following products.
 
 **Local files.** Create a JSON Lines file named `local.jsonl` with one record per line.
 
-```text
+```json
 {"repository":"copernicusclimatedatastore","dataset":"era5_single_level","variable":"t2m","spatial_resolution":0.25,"temporal_resolution":"1H","additional_parameters":{},"file_paths":["/absolute/path/2m_temperature_2025.nc"]}
 ```
 The dataset identifiers must match the management policy.
