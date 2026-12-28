@@ -36,7 +36,7 @@ GB and MB are decimal throughout. The last column includes one original file.
 
 The combined estimate falls from 31.83 GB to 13.06 GB of managed data and
 from 97.2 to 75.7 minutes compared with retaining native factor 1 for 2025.
-The [estimator](../../storage/README.md#estimate-time-and-storage-before-ingestion)
+The [estimator](../../storage/README.md#3-estimate-time-and-storage-before-ingestion)
 still charges for reading, standardizing and reducing every observation.
 The timing model attributes 0.16 seconds per million observations to input
 processing and an additional 0.11 seconds per million native values written.
@@ -80,7 +80,7 @@ These counts are bytes. A rewrite replaces an existing partition, so only
 the difference in size contributes to net growth. The preview ran the source
 pipeline in a disposable stage and took 1.27 and 1.92 seconds respectively.
 It excludes post-ingestion combination. The fixture used one source.
-See [preview instructions](../../storage/README.md#measure-an-incremental-rewrite).
+See [preview instructions](../../storage/ingest_data/estimate.py#L264-L280).
 
 ## Measured runs
 

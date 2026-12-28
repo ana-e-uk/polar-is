@@ -464,7 +464,7 @@ Find queries include only passing values and their coordinates, with no
 Boolean mask. A successful empty selection returns empty arrays. Inspect
 `coverage.spatial_percent`, `coverage.estimated`, hit and miss counts, and
 warnings for availability. Coverage counts refer to the requested grid
-before filtering. See the [storage guide](../storage/README.md#query-access)
+before filtering. See the [storage guide](../storage/README.md#query-planning-and-execution)
 for aggregation, fallback and monitor policies.
 
 `GET /api/v1/status` is public and reports the access mode, running jobs,

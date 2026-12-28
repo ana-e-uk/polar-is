@@ -81,7 +81,7 @@ Finer observations can be aggregated to produce coarser results. A coarse aggreg
 
 When the necessary detail is missing, POLARIS can offer a labelled estimate based on an available coarser product. The user must explicitly allow these estimates. 
 
-See [Storage hierarchy]() for information about the values retained at each level.
+See [Storage hierarchy](../storage/README.md#storage-hierarchy) for information about the values retained at each level.
 
 ## On-the-fly downloads
 When a query cannot be fully answered from storage, POLARIS determines whether the missing observations can be retrieved from a supported external repository.
@@ -209,7 +209,7 @@ access:
   half_life_days: 30
 ```
 
-See [Storage and download limits]() for the meaning of these parameters.
+See [Storage and download limits](../storage/README.md#storage-and-download-limits) for the meaning of these parameters.
 
 ### Temporary results
 

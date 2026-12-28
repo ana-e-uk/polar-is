@@ -8,16 +8,16 @@ Access POLARIS through the University of Minnesota server using either interface
 
 * [Web interface](https://iharpv.cs.umn.edu) -- interactively explore, visualize, and download data.
 
-* [Command-line interface](#command-line-interface-setup) -- submit queries and download plots and data directly to your computer.
+* [Command-line interface](#command-line-interface) -- submit queries and download plots and data directly to your computer.
 
 <!-- * Supported queries [list](#supported-queries)
-* Available data [citations](#citations-for-data-in-polaris) -->
+* Available data [citations](#data-citations) -->
 
 <!-- Additional documentation:
 * [General overview](DEV_docs.md) - outlines POLARIS pipeline, defines terms used throughout code.
     * [Storage](storage/README.md) - implementation details.
     * [API](api/README.md) - describes web and command-line interface.
-* [Create a local version of POLARIS](#create-a-local-version-of-polaris) instructions.
+* [Create a local version of POLARIS](DEV_docs.md#running-polaris-locally) instructions.
 * [Publications](#publications) related to POLARIS. -->
 
 ## Overview
@@ -32,7 +32,7 @@ POLARIS organizes stored data to reduce the amount of information read for each 
 
 * **Hierarchy levels** store precomputed versions of the data at different spatial and temporal resolutions.
 
-See the [system overview]() for more information.
+See the [system overview](DEV_docs.md#system-overview) for more information.
 
 
 ## Web interface
@@ -94,7 +94,7 @@ The first two commands download PNG plots. The last command downloads a NetCDF f
 
 Enter `help` or `?` to list available commands.
 
-See the [CLI documentation]() for the complete syntax and additional examples.
+See the [CLI documentation](api/README.md#command-line-interface) for the complete syntax and additional examples.
 
 ## Supported queries
 

@@ -67,28 +67,28 @@ A query can also return available observations alone or use labelled estimates w
 
 The CLI allows users to describe queries, submit them to a POLARIS server, and download PNG plots or NetCDF files. It mainitains named data objects so users can perform multiple operations on the same selection.
 
-[Installation and usage]()
+[Installation and usage](README.md#command-line-interface)
 
-[CLI sppecifications]()
+[CLI sppecifications](api/README.md#command-line-interface)
 
 ### Web intreface and API
 `api/interface/`
 
 The frontnend providdes interactive controls for selecting datasets, regions, time intervals and query finctions. The baciend accepts requests from both interfaces and provides access to the catalog, query jobs, and results.
 
-[API documentation]()
+[API documentation](api/README.md)
 
 ### Storage and ingestion
 `storage/`
 
 The storange component organizes observations by dataset, variable, spatial extent, time interval, and resolution. During ingestion, POLARIS standardizes incoming data and precomputes selected spatial and temporal aggregates.
 
-[Storage and ingestion documentation]()
+[Storage and ingestion documentation](storage/README.md)
 
 ### Query management
 `polaris/services/`
 
-The query manager validates requests, schedules, jobs, coordinates access to storage, and prepares results for the requesting interface. [Query management documentation]()
+The query manager validates requests, schedules, jobs, coordinates access to storage, and prepares results for the requesting interface. [Query management documentation](polaris/README.md)
 
 ### On-the-fly resampling
 `storage/query_data/`
@@ -97,25 +97,25 @@ When the requested resolution is unavailable as a stored product, POLARIS checke
 
 For example, a query requesting daily temperatures can use hourly observations if the daily product has not been stored.
 
-[Query planning and resampling]()
+[Query planning and resampling](polaris/README.md#on-the-fly-resampling)
 
 ### On-the-fly downloads
 `polaris/services/acquisition.py`
 
 When a query requires observations that are missing from storage, POLARIS determines which provider requests to use. The user can revoew the proposed download before POLARIS retrieves and ingests the additional data.
 
-[On-the-fly downloads]()
+[On-the-fly downloads](polaris/README.md#on-the-fly-downloads)
 
 ### Query monitor
 `polaris/services/query_monitor.py`
 
 POLARIS records accepted queries. The query monitor analyzes this history to identify frequently used storage levels and candidates for removal or download.
 
-[Query monitor]()
+[Query monitor](polaris/README.md#query-monitor)
 
 ## Running POLARIS locally
 
-To connect to an existing server, follow the [CLI installation instructions](). 
+To connect to an existing server, follow the [CLI installation instructions](README.md#install). 
 
 To maintain your own POLARIS instance, install the server dpendencies and configure a local data store. 
 
@@ -145,8 +145,8 @@ The optional dependency groups enable testing, PNG generation, and remote downlo
 
 1. Review the storage paths and configureation in `config.yaml`.
 2. Prepare the data management policy and source files.
-3. [Ingest data]().
-4. [Build and start the web interface]().
+3. [Ingest data](storage/README.md#data-ingestion).
+4. [Build and start the web interface](api/README.md#run-the-built-application).
 5. Connect through the browser or CLI.
 
 ```bash
@@ -157,7 +157,7 @@ The optional dependency groups enable testing, PNG generation, and remote downlo
 
 ### Main configuration
 
-POLARIS reads its shared configuration from [config.yaml]().
+POLARIS reads its shared configuration from [config.yaml](config.yaml).
 
 | Parameter | Purpose |
 |---|---|
@@ -196,7 +196,7 @@ A repository identifies an external data provider, such as the Copernicus Climat
 3. Implement and register a download adapter if remote acquisition is supported.
 4. Validate downloaded files and their spatial and temporal coverage.
 
-[Detailed guide to adding a repository]()
+[Detailed guide to adding a repository](storage/documentation/HOW_TO_add-new-repo.md)
 
 ### Add a dataset
 
@@ -207,7 +207,7 @@ A dataset describes a collection of observations provided by a repository.
 3. Add provider-specific request handling if remote downloads are supported.
 4. Ingest a small sample and verify its results.
 
-[Detailed guide to adding a dataset]()
+[Detailed guide to adding a dataset](storage/documentation/HOW_TO_add-new-dataset.md)
 
 ### Add a variable
 
@@ -233,7 +233,7 @@ Buckets determine how geographic searches are narrowed. Partitions determine how
 
 Bucket dimensions are configurable in `config.yaml`. Spatial partition boundaries are derived from bucket boundaries and supported coarseness factors. Temporal partition boundaries are defined in `storage/hierarchy.py`.
 
-See [Changing the storage layout]() before modifying an existing store.
+See [Changing the storage layout](storage/README.md#changing-the-storage-layout) before modifying an existing store.
 
 ### Testing
 
@@ -248,4 +248,4 @@ cd api/interface/frontend
 npm run build
 ```
 
-Additional performance measurements and real-data experiements are available in the [benchmarks]() and [integration report]().
+Additional performance measurements and real-data experiements are available in the [benchmarks](tests/benchmarks/storage_benchmark_report.md) and [integration report](tests/integration/REPORT.md).

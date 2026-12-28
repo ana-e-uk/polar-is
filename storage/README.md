@@ -389,7 +389,7 @@ It then applies the requested function and produces the result.
 
 The query manager handles additional downloads separately.
 
-See [Query management]() for approval decisions, coverage reportiong, and query monitoring.
+See [Query management](../polaris/README.md) for approval decisions, coverage reportiong, and query monitoring.
 
 ## Storage and download limits
 POLARIS uses configurable limits to manage disk usage and download sizes. 
