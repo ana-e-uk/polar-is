@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from storage.grid_topology import add_rectilinear_bounds
+from storage.grid_topology import add_rectilinear_bounds, era5_template
 from storage.ingest_data.combine_data import (
     combine_daily_arrays,
     regrid_daily_to_target,
@@ -63,6 +63,45 @@ def test_rectilinear_grid_asset_retains_bounds_and_cell_area():
     assert bool((grid["cell_area"] > 0).all())
     assert grid["cell_area"].attrs["units"] == "m2"
     assert bool((grid["domain_mask"] == 1).all())
+
+
+def test_era5_remapping_stops_at_both_poles():
+    grid = xesmf_grid(era5_template())
+    np.testing.assert_allclose(grid.lat_b.values[[0, 1, -2, -1]], [-90, -89.875, 89.875, 90])
+    assert np.all(np.diff(grid.lat_b.values) > 0)
+    assert np.all(grid.cell_area.values[[0, -1]] > 0)
+
+
+def test_conservative_remap_uses_the_weight_geometry_for_totals(tmp_path, monkeypatch):
+    from storage.ingest_data import combine_data
+
+    source = _rectilinear_dataset(pd.date_range("2020-01-01", periods=1), 1.0)
+    target = add_rectilinear_bounds(xr.Dataset(coords={
+        "latitude": ("y", [0.125]), "longitude": ("x", [0.125]),
+    }))
+    # Model a projection where the four source cells have unequal spherical areas.
+    areas = xr.DataArray([[1., 2.], [3., 4.]], dims=("y", "x"))
+    calls = []
+
+    def cell_area(grid):
+        calls.append(grid.sizes["x"])
+        return areas if grid.sizes["x"] == 2 else xr.DataArray([[10.]], dims=("y", "x"))
+
+    def operator(source, target, method, filename, **kwargs):
+        Path(filename).touch()
+
+        def remap(values):
+            return ((values * areas).sum(("y", "x")) / 10).expand_dims(y=1, x=1)
+        return remap
+
+    xe = SimpleNamespace(Regridder=operator, util=SimpleNamespace(cell_area=cell_area))
+    monkeypatch.setattr(combine_data, "_load_xesmf", lambda: xe)
+    monkeypatch.setattr(combine_data, "_REMAP_AREAS", {})
+    for factor in [1, 2]:
+        values = xr.DataArray([[10., 2.], [np.nan, 4.]], dims=("y", "x")) * factor
+        result = regrid_daily_to_target(values, source, target, tmp_path, "conservative")
+        np.testing.assert_allclose(result, [[16. * factor]])
+    assert calls == [2, 1]
 
 
 def test_regrid_operator_and_grid_assets_are_reused(tmp_path, monkeypatch):

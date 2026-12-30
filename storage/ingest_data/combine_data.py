@@ -25,6 +25,7 @@ from storage.bucket_lookup import ensure_bucket_lookup
 from storage.grid_topology import (
     _axis_edges,
     grid_cell_area,
+    latitude_edges,
     ensure_grid_catalog,
     era5_template,
 )
@@ -104,7 +105,7 @@ def xesmf_grid(data: xr.Dataset) -> xr.Dataset:
     )
     if latitude.ndim == 1 and longitude.ndim == 1:
         grid = grid.assign_coords(
-            lat_b=("y_b", _axis_edges(data, "latitude")),
+            lat_b=("y_b", latitude_edges(data)),
             lon_b=("x_b", _axis_edges(data, "longitude")),
         )
     else:
@@ -172,6 +173,21 @@ def _is_periodic(grid: xr.Dataset) -> bool:
     return bool(abs(edges[-1] - edges[0]) >= 359)
 
 
+_REMAP_AREAS: dict[str, xr.DataArray] = {}
+
+
+def _remap_area(xe, grid, grid_id):
+    """Reuse the spherical areas used by ESMF's conservative weights across days."""
+    area = _REMAP_AREAS.get(grid_id)
+    if area is None:
+        # Projected pixel widths cannot recover the spherical overlap fractions.
+        area = xr.DataArray(xe.util.cell_area(grid).values, dims=("y", "x"))
+        if len(_REMAP_AREAS) >= 4:
+            _REMAP_AREAS.clear()
+        _REMAP_AREAS[grid_id] = area
+    return area
+
+
 def regrid_daily_to_target(
     values: xr.DataArray,
     source: xr.Dataset,
@@ -231,9 +247,9 @@ def regrid_daily_to_target(
     if method == "conservative":
         # Conservative interpolation acts on densities. Missing cells add no
         # quantity and must not inflate neighboring totals by renormalization.
-        density = values.fillna(0) / source_grid.cell_area
+        density = values.fillna(0) / _remap_area(xe, source_grid, source_hash)
         support = regridder(values.notnull().astype(float))
-        remapped = (regridder(density) * target_grid.cell_area).where(support > 0)
+        remapped = (regridder(density) * _remap_area(xe, target_grid, target_hash)).where(support > 0)
     else:
         remapped = regridder(values, keep_attrs=True, skipna=True, na_thres=1.0)
     # xESMF preserves auxiliary source coordinates. A projected source can

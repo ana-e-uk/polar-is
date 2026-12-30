@@ -1,4 +1,4 @@
-"""Local data selectors, temperature normalization and independent retention policies."""
+"""Local data selectors, scientific field checks and independent retention policies."""
 
 import json
 
@@ -23,6 +23,60 @@ def isolated_store(tmp_path, monkeypatch):
     monkeypatch.setenv("POLARIS_DATA_ROOT", str(tmp_path / "data"))
     # Read the overridden config without changing the other tests' cached settings.
     return get_settings.__wrapped__()
+
+
+def test_carra_surface_pressure_uses_average_and_preserves_pa(tmp_path, monkeypatch):
+    settings = isolated_store(tmp_path, monkeypatch)
+    monkeypatch.setitem(CARRA_DOMAINS, "east", (2, 2))
+    dataset = "carra_single_level"
+    source = tmp_path / "pressure.nc"
+    values = np.broadcast_to(100000 + 20. * np.arange(8)[:, None, None], (8, 2, 2))
+    xr.Dataset(
+        {"sp": (("time", "latitude", "longitude"), values,
+                {"units": "Pa", "GRIB_paramId": 134, "standard_name": "surface_air_pressure"})},
+        coords={"time": pd.date_range("2025-01-01", periods=8, freq="3h"),
+                "latitude": [70., 71.], "longitude": [10., 11.]},
+    ).to_netcdf(source)
+    defaults = settings.access["aggregation"][dataset]
+    assert "surface_pressure" in defaults["average"]
+    row = dict(repository=CDS, dataset=dataset, variable="sp", temporal_resolution="3H",
+               spatial_resolution=2.5, additional_parameters={"region": "east"})
+    manifest = tmp_path / "local.jsonl"
+    manifest.write_text(json.dumps(dict(row, file_paths=[str(source)])) + "\n")
+    policy = tmp_path / "manage.json"
+    policy.write_text(json.dumps(dict(row, aggregation="average",
+                                      levels=[{"space": "source", "time": "day"}])))
+    driver.ingest_data(settings=settings, data_to_manage=policy, downloaded_manifest=manifest)
+    query = dict(repository=CDS, dataset=dataset, variable="surface_pressure",
+                 additional_parameters={"region": "east"}, region=dict(west=9, east=12, south=69, north=72),
+                 time_start="2025-01-01", time_end="2025-01-01", time_unit="Day",
+                 coarseness_factor=1, function="timeseries", aggregation_method="mean")
+    result, = execute_query(query, settings).groups
+    assert result.data.surface_pressure.attrs["units"] == "Pa"
+    np.testing.assert_allclose(result.data.surface_pressure, [100070.])
+
+
+@pytest.mark.parametrize("bad_attrs", [
+    {"units": "hPa"}, {"units": "Pa", "GRIB_paramId": 151},
+    {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+])
+def test_carra_surface_pressure_checks_each_input_before_merge(tmp_path, monkeypatch, bad_attrs):
+    settings = isolated_store(tmp_path, monkeypatch)
+    paths = []
+    for day, attrs in enumerate(({"units": "Pa"}, bad_attrs), 1):
+        path = tmp_path / f"{day}.nc"
+        xr.Dataset(
+            {"sp": (("time", "latitude", "longitude"), np.ones((8, 2, 2)), attrs)},
+            coords={"time": pd.date_range(f"2025-01-{day:02d}", periods=8, freq="3h"),
+                    "latitude": [70., 71.], "longitude": [10., 11.]},
+        ).to_netcdf(path)
+        paths.append(str(path))
+    row = dict(repository=CDS, dataset="carra_single_level", variable="sp",
+               temporal_resolution="3H", spatial_resolution=2.5, additional_parameters={"region": "east"},
+               file_paths=paths, keep_source=True, aggregation="average")
+    with pytest.raises(ValueError, match="surface pressure"):
+        driver.check_data([row], settings)
+    assert not settings.catalog_db.exists()
 
 
 def test_local_fields_sharing_one_file_can_have_separate_policies(tmp_path, monkeypatch):

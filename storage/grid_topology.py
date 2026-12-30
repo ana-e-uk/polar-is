@@ -214,14 +214,19 @@ def _axis_edges(data: xr.Dataset, coordinate: str) -> np.ndarray:
     )
 
 
+def latitude_edges(data: xr.Dataset) -> np.ndarray:
+    """Stop rectilinear cells centered on either pole at the physical latitude limit."""
+    return np.clip(_axis_edges(data, "latitude"), -90, 90)
+
+
 def grid_cell_area(data: xr.Dataset) -> xr.DataArray:
     """Calculate reusable cell areas for a canonical standardized grid."""
     if data["latitude"].ndim == 1 and data["longitude"].ndim == 1:
-        latitude_edges = np.clip(_axis_edges(data, "latitude"), -90, 90)
+        lat_edges = latitude_edges(data)
         longitude_edges = _axis_edges(data, "longitude")
         latitude_factor = np.abs(
-            np.sin(np.deg2rad(latitude_edges[1:]))
-            - np.sin(np.deg2rad(latitude_edges[:-1]))
+            np.sin(np.deg2rad(lat_edges[1:]))
+            - np.sin(np.deg2rad(lat_edges[:-1]))
         )
         longitude_width = np.abs(np.deg2rad(np.diff(longitude_edges)))
         area = (

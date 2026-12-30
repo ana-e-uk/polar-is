@@ -92,7 +92,29 @@ def _select_pressure_level(source, variable, level):
     return result
 
 
-def open_files(file_paths: list[str], *, variable: str) -> xr.Dataset:
+def _select_field(source, variable, dataset):
+    """Check field identity before combining files can hide conflicting metadata."""
+    if variable not in source.data_vars:
+        raise ValueError(
+            f"Dataset variable {variable!r} was not found. Select one time/y/x variable from {list(source.data_vars)}"
+        )
+    selected = source[[variable]]
+    if dataset == "carra_single_level" and variable == "sp":
+        # CARRA parameter 134 is instantaneous surface pressure, distinct from MSL pressure.
+        field = selected[variable]
+        attrs = field.attrs
+        if _units(field) != "Pa":
+            raise ValueError(f"Expected CARRA surface pressure in Pa, got {_units(field)!r}")
+        if (str(attrs.get("GRIB_paramId", 134)) != "134"
+                or attrs.get("GRIB_typeOfLevel", "surface") != "surface"
+                or attrs.get("standard_name") in {"air_pressure_at_mean_sea_level", "mean_sea_level_pressure"}):
+            raise ValueError("CARRA sp metadata conflicts with surface pressure")
+        if "units" not in attrs:
+            selected[variable] = field.assign_attrs(units="Pa")
+    return selected
+
+
+def open_files(file_paths: list[str], *, variable: str, dataset: str | None = None) -> xr.Dataset:
     """Open and combine NetCDF files.
 
     Files are combined using their coordinates by concatenating
@@ -104,12 +126,11 @@ def open_files(file_paths: list[str], *, variable: str) -> xr.Dataset:
     units = set()
 
     def validate(source):
-        if variable not in source.data_vars:
-            raise ValueError(f"Dataset variable {variable!r} was not found")
+        source = _select_field(source, variable, dataset)
         units.add(_units(source[variable]))
         if len(units) != 1:
             raise ValueError(f"Inconsistent units for {variable} across source files")
-        return source[[variable]]
+        return source
 
     return xr.open_mfdataset(
         file_paths,
@@ -473,9 +494,7 @@ def prepare_source(source, *, record=None, variable=None, settings=None, metadat
     selector = record or {}
     variable = selector.get("variable", variable)
     if variable is not None:
-        if variable not in source.data_vars:
-            raise ValueError(f"Select one time/y/x variable from {list(source.data_vars)}")
-        source = source[[variable]]
+        source = _select_field(source, variable, selector.get("dataset"))
         level = canonical_parameters(selector.get("additional_parameters", {})).get("pressure_level")
         if level is not None:
             source = _select_pressure_level(source, variable, level)
@@ -538,7 +557,7 @@ def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
             source_paths.update(file_paths)
 
         # Read in all files in list
-        with open_files(file_paths, variable=record["variable"]) as data:
+        with open_files(file_paths, variable=record["variable"], dataset=record["dataset"]) as data:
 
             data, standard_var_name, grid_type = prepare_source(data, record=record, settings=settings)
             # Save info of new file

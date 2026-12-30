@@ -567,7 +567,7 @@ def check_data(
             selections.add(selection)
 
         try:
-            with open_files(record["file_paths"], variable=record["variable"]) as source:
+            with open_files(record["file_paths"], variable=record["variable"], dataset=record["dataset"]) as source:
                 data, variable, grid_type = prepare_source(source, record=record, settings=settings)
                 _, grid = resolve_grid(data, dict(record, grid_type=grid_type))
                 grid_id = canonical_grid_id(grid)

@@ -74,7 +74,7 @@ access:
     carra_height:
       average: [temperature, pressure]
     carra_single_level:
-      average: [2m_temperature]
+      average: [2m_temperature, surface_pressure]
     carra_pressure_level:
       average: [cloud_cover, geopotential, temperature]
     cerra_single_level:
@@ -154,7 +154,7 @@ name_docs: {
       "display_name": "CARRA Single Levels",
       "citation": "Schyberg, H. et al. (2020). Arctic regional reanalysis on single levels from 1991 to present. Copernicus Climate Change Service. https://doi.org/10.24381/cds.713858f6",
       "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [2.5], "units": "km"},
-      "variables": {"t2m": "2m_temperature"},
+      "variables": {"t2m": "2m_temperature", "sp": "surface_pressure"},
       "additional_parameters": {"region": ["east", "west"]},
       "temporal_sampling": ["3H"]
     },
