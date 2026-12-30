@@ -24,6 +24,73 @@ from storage.ingest_data.downloaded_manifest import (
     downloaded_manifest_lock,
 )
 
+
+def _units(field):
+    return field.attrs.get("units", field.attrs.get("UNITS"))
+
+
+def _standardize_temperature(field):
+    """Normalize absolute temperatures on decoded arrays, before policy checks."""
+    names = (str(field.name), str(field.attrs.get("standard_name", "")))
+    if not any(
+        name == "temperature" or name.endswith("_temperature")
+        or name.startswith("ice_temperature_layer_") or name == "temperature_of_snow_layer"
+        for name in names
+    ):
+        return field
+
+    units = str(_units(field)).casefold().replace("°", "").replace("_", "").replace(" ", "")
+    celsius = units in {"c", "degc", "degreec", "degreesc", "celsius",
+                        "degcelsius", "degreecelsius", "degreescelsius"}
+    if not celsius and units not in {"k", "kelvin", "degk", "degreek", "degreesk",
+                                    "degreekelvin", "degreeskelvin"}:
+        return field
+
+    attrs = dict(field.attrs)
+    attrs.pop("UNITS", None)
+    attrs["units"] = "K"
+    if celsius:
+        # xarray has already applied packing and masked fill values. Do not
+        # reuse a Celsius scale/offset or integer dtype when serializing kelvin.
+        for key in ("valid_min", "valid_max", "valid_range", "actual_range"):
+            if key in attrs:
+                bounds = np.asarray(attrs[key])
+                if key != "actual_range" and bounds.dtype == field.encoding.get("dtype"):
+                    bounds = bounds * field.encoding.get("scale_factor", 1) + field.encoding.get("add_offset", 0)
+                attrs[key] = bounds + 273.15
+        converted = field + 273.15
+        converted.encoding = {
+            k: field.encoding[k] for k in ("chunksizes", "zlib", "complevel", "shuffle")
+            if k in field.encoding
+        }
+        field = converted
+    result = field.copy(deep=False)
+    result.attrs = attrs
+    return result
+
+
+def _select_pressure_level(source, variable, level):
+    """Select one exact pressure label in hPa, never a positional index."""
+    if "pressure_level" not in source.coords or "pressure_level" not in source[variable].dims:
+        raise ValueError(f"{variable} has no pressure_level axis")
+    axis = source.pressure_level
+    units = str(_units(axis)).casefold()
+    if units not in {"hpa", "pa", "mbar", "millibar"}:
+        raise ValueError(f"Unknown pressure_level units: {_units(axis)!r}")
+    label = level * 100 if units == "pa" else level
+    if not axis.to_index().is_unique or label not in axis.to_index():
+        raise ValueError(f"Expected a unique pressure_level of {level} hPa")
+    result = source.sel(pressure_level=label, drop=True)
+    # The provider's chunk tuple still includes the removed vertical axis.
+    chunks = source[variable].encoding.get("chunksizes")
+    if chunks:
+        result[variable].encoding["chunksizes"] = tuple(
+            size for dim, size in zip(source[variable].dims, chunks, strict=True)
+            if dim != "pressure_level"
+        )
+    return result
+
+
 def open_files(file_paths: list[str], *, variable: str) -> xr.Dataset:
     """Open and combine NetCDF files.
 
@@ -38,10 +105,10 @@ def open_files(file_paths: list[str], *, variable: str) -> xr.Dataset:
     def validate(source):
         if variable not in source.data_vars:
             raise ValueError(f"Dataset variable {variable!r} was not found")
-        units.add(source[variable].attrs.get("units"))
+        units.add(_units(source[variable]))
         if len(units) != 1:
             raise ValueError(f"Inconsistent units for {variable} across source files")
-        return source
+        return source[[variable]]
 
     return xr.open_mfdataset(
         file_paths,
@@ -261,10 +328,13 @@ def inspect_grid(ds: xr.Dataset) -> tuple[xr.Dataset, dict]:
 
     return ds, {"grid_type": grid_type}
 
-def validate_lat_lon(ds):
-    ds = ds.assign_coords(
-        longitude=ds["longitude"] % 360
-    )
+def validate_lat_lon(ds, *, longitude_origin=0):
+    lon = ds["longitude"]
+    # Keep regional grids crossing Greenwich contiguous for cell bounds and area.
+    if longitude_origin == 0:
+        ds = ds.assign_coords(longitude=lon % 360)
+    elif not ((lon >= longitude_origin) & (lon < longitude_origin + 360)).all():
+        ds = ds.assign_coords(longitude=(lon - longitude_origin) % 360 + longitude_origin)
 
     lon = ds["longitude"]
     if lon.ndim == 1 and lon.to_index().has_duplicates:
@@ -285,8 +355,8 @@ def validate_lat_lon(ds):
     
     return ds
 
-def sort_lat_lon(ds, lat_name="latitude", lon_name="longitude"):
-    ds = validate_lat_lon(ds)
+def sort_lat_lon(ds, lat_name="latitude", lon_name="longitude", *, longitude_origin=0):
+    ds = validate_lat_lon(ds, longitude_origin=longitude_origin)
 
     lat= ds[lat_name]
     if lat.ndim == 1 and lat[0] > lat[-1]:
@@ -397,25 +467,39 @@ def remove_singleton_source_coordinates(ds: xr.Dataset) -> xr.Dataset:
     return result.squeeze(extra, drop=True)
 
 
-def prepare_source(source, *, record=None, variable=None, settings=None):
+def prepare_source(source, *, record=None, variable=None, settings=None, metadata_only=False):
     """Normalize the same axes, singleton dimensions and grid for inspection and ingestion."""
+    selector = record or {}
+    variable = selector.get("variable", variable)
+    if variable is not None:
+        if variable not in source.data_vars:
+            raise ValueError(f"Select one time/y/x variable from {list(source.data_vars)}")
+        source = source[[variable]]
+        level = selector.get("additional_parameters", {}).get("pressure_level")
+        if level is not None:
+            source = _select_pressure_level(source, variable, level)
     data, info = inspect_grid(source)
     labels = data.timestamp.to_index()
     if isinstance(labels, xr.CFTimeIndex) or getattr(labels, "tz", None) is not None:
         data = data.assign_coords(timestamp=utc_index(labels))
     kind = info["grid_type"]
     if kind == "rectilinear":
-        data = sort_lat_lon(data)
+        names = (settings or get_settings()).name_docs
+        datasets = names.get(selector.get("repository"), {})
+        grid = datasets.get(selector.get("dataset"), {}).get("grid", {})
+        data = sort_lat_lon(data, longitude_origin=grid.get("longitude_origin", 0))
     elif kind == "curvilinear":
         data = validate_lat_lon(data)
     data = remove_singleton_source_coordinates(data)
-    if record is not None:
+    if record is not None and not metadata_only:
         data, variable = get_standard_var_name(data, record, settings=settings)
     fields = [v for v in data.data_vars if set(data[v].dims) == {"timestamp", "y", "x"}]
     if variable is None and len(fields) == 1:
         variable = fields[0]
     if variable not in fields:
         raise ValueError(f"Select one time/y/x variable from {fields}")
+    if not metadata_only:
+        data[variable] = _standardize_temperature(data[variable])
     data, kind = add_grid_topology(data, variable, kind)
     return data, variable, kind
 
@@ -444,6 +528,8 @@ def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
 
     standardized_metadata = []
     source_paths = set()
+    retained = {Path(path).resolve() for r in records if r.get("keep_source")
+                for path in r["file_paths"]}
 
     for record in records:
         file_paths = record["file_paths"]
@@ -472,7 +558,8 @@ def standardize(records, tmp_dir, metadata_output, *, settings=None) -> None:
 
     # Delete source files once consolidated and standardized data is saved.
     for path in source_paths:
-        Path(path).unlink()
+        if Path(path).resolve() not in retained:
+            Path(path).unlink()
 
 if __name__ == "__main__":
 

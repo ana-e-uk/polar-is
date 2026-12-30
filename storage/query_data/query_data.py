@@ -363,6 +363,10 @@ def normalize_query(
         additional_parameters = {}
     if not isinstance(additional_parameters, Mapping):
         raise ValueError("additional_parameters must be a dictionary")
+    # HTML selectors and CLI KEY=VALUE pairs submit numeric hPa labels as text.
+    pressure = additional_parameters.get("pressure_level")
+    if isinstance(pressure, str) and pressure.isdecimal():
+        additional_parameters = dict(additional_parameters, pressure_level=int(pressure))
     combined = settings.combined_dataset
     if (repository, dataset) == (combined.get("repository"), combined.get("dataset")):
         variants = available_combined_variants(settings).get(variable)

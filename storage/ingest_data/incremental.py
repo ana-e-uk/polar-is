@@ -53,7 +53,7 @@ def resolve_grid(native, record):
             template = opened.load()
     else:
         template = native
-    if record.get("dataset") in ("carra_height", "carra_single_level"):
+    if record.get("dataset") in ("carra_height", "carra_single_level", "carra_pressure_level"):
         domain = record["additional_parameters"]["region"]
         if (template.sizes["y"], template.sizes["x"]) != CARRA_DOMAINS[domain][:2]:
             raise ValueError("CARRA requires a complete regional grid or grid_template")

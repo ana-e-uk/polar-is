@@ -180,6 +180,11 @@ def test_source_filters_and_dataset_parameters_are_validated():
     assert result.additional_parameters == {"height": "15m", "region": "west"}
     assert available_datasets(result.repository) == (
         "carra_height",
+        "carra_pressure_level",
+        "carra_single_level",
+        "cerra_daily",
+        "cerra_single_level",
+        "eobs_daily",
         "era5_single_level",
     )
     assert available_variables(result.repository, result.dataset) == (
@@ -192,6 +197,24 @@ def test_source_filters_and_dataset_parameters_are_validated():
     assert available_additional_parameters(
         result.dataset, result.repository
     ) == {"height": ("15m", "30m"), "region": ("east", "west")}
+
+
+def test_pressure_selector_from_cli_and_merra_rectangular_cells():
+    from polaris.services.query_service import _estimated_group_cells
+
+    q = normalize_query(_query(
+        dataset="carra_pressure_level", variable="geopotential",
+        additional_parameters={"region": "east", "pressure_level": "70"},
+    ))
+    assert q.additional_parameters == {"region": "east", "pressure_level": 70}
+    assert available_variables("nasaearthdata", "merra2_m2i1nxint") == (
+        "vertically_integrated_virtual_potential_temperature",
+    )
+    q = normalize_query(_query(
+        dataset="merra2_m2i1nxint", variable="vertically_integrated_virtual_potential_temperature",
+        additional_parameters={}, region={"west": 0, "east": 5, "south": 0, "north": 2},
+    ))
+    assert _estimated_group_cells(q, get_settings()) == 3 * 5  # factor 2
 
 
 @pytest.mark.parametrize(

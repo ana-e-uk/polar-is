@@ -37,17 +37,6 @@ def store(root):
              for k, p in vars(base).items() if isinstance(p, Path) and k != "_initialize"}
     s = replace(base, **paths, _initialize=root / "initialize")
     s.combined_dataset["cache_dir"] = root / "regridding"
-    # These are local fixtures, separate from the remote 15/30 m height products.
-    for name, cadence, km, alias, field in (
-        (CARRA, "3H", 2.5, "t2m", "2m_temperature"),
-        (CERRA, "1D", 5.5, "tp", "total_precipitation"),
-    ):
-        s.name_docs[CDS][name] = dict(
-            display_name=name, temporal_sampling=[cadence],
-            variables={alias: field, field: field},
-            additional_parameters={"region": ["east"]} if name == CARRA else {},
-            grid=dict(type="projected", name="lambert-conformal", resolution=[km], units="km"),
-        )
     return s
 
 

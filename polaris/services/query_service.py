@@ -83,13 +83,16 @@ def _longitude_span(west: float, east: float) -> float:
 def _estimated_group_cells(query, settings: Settings) -> int:
     try:
         grid = settings.name_docs[query.repository][query.dataset]["grid"]
-        resolution = float(grid["resolution"][0]) * query.coarseness_factor
+        # Rectangular grids such as MERRA-2 give degrees latitude x longitude.
+        height, separator, width = str(grid["resolution"][0]).partition("x")
+        dy = float(height) * query.coarseness_factor
+        dx = float(width if separator else height) * query.coarseness_factor
         units = str(grid["units"]).lower()
     except (KeyError, IndexError, TypeError, ValueError) as error:
         raise ValueError(
             "Polar-is cannot safely estimate the selected dataset's grid size"
         ) from error
-    if not math.isfinite(resolution) or resolution <= 0:
+    if not all(math.isfinite(step) and step > 0 for step in (dy, dx)):
         raise ValueError(
             "Polar-is cannot safely estimate the selected dataset's grid size"
         )
@@ -97,8 +100,8 @@ def _estimated_group_cells(query, settings: Settings) -> int:
     latitude_span = query.region.north - query.region.south
     longitude_span = _longitude_span(query.region.west, query.region.east)
     if units in {"degree", "degrees"}:
-        rows = math.ceil(latitude_span / resolution) + 1
-        columns = math.ceil(longitude_span / resolution) + 1
+        rows = math.ceil(latitude_span / dy) + 1
+        columns = math.ceil(longitude_span / dx) + 1
     elif units in {"km", "kilometer", "kilometers"}:
         # Use the latitude closest to the equator for a conservative longitude
         # width. The extra boundary row/column avoids underestimating partial
@@ -114,8 +117,8 @@ def _estimated_group_cells(query, settings: Settings) -> int:
             * 111.32
             * math.cos(math.radians(closest_latitude))
         )
-        rows = math.ceil(latitude_km / resolution) + 1
-        columns = math.ceil(longitude_km / resolution) + 1
+        rows = math.ceil(latitude_km / dy) + 1
+        columns = math.ceil(longitude_km / dx) + 1
     else:
         raise ValueError(
             f"Polar-is cannot estimate grid sizes expressed in {grid['units']!r}"

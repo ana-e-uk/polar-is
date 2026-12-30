@@ -136,6 +136,11 @@ def _record_matches_request(available: dict[str, Any], request: dict[str, Any]) 
     )
 
 
+def _policy_key(record):
+    # Several independent variables and levels may live in one NetCDF file.
+    return (tuple(record["file_paths"]), dataset_variant_identity(record)[0], record["variable"])
+
+
 def _validate_fields(record, required, label):
     """Check shared selectors before validating paths or provider instructions."""
     missing = required - record.keys()
@@ -217,7 +222,7 @@ def select_data_to_manage(
             )
         if policies is not None:
             for i in matches:
-                key = tuple(downloaded[i]["file_paths"])
+                key = _policy_key(downloaded[i])
                 previous = policies.get(key)
                 merged = set(levels)
                 if previous and previous["aggregation"] != request["aggregation"]:
@@ -248,7 +253,12 @@ def select_data_to_manage(
     remaining_paths = {
         Path(value).resolve() for record in remaining for value in record["file_paths"]
     }
-    overlap = sorted(str(path) for path in selected_paths & remaining_paths)
+    consumable = {
+        Path(value).resolve()
+        for record in downloaded if not record.get("keep_source")
+        for value in record["file_paths"]
+    }
+    overlap = sorted(map(str, selected_paths & remaining_paths & consumable))
     if overlap:
         raise IngestionStateError(
             "Selected and unselected downloaded records share source paths; "
@@ -515,7 +525,7 @@ def check_data(
     if not records:
         raise IngestionStateError(f"No records found in {settings.downloaded_data_}")
 
-    seen: set[Path] = set()
+    seen: dict[Path, set[tuple]] = {}
     total_bytes = 0
     known = {
         (row["dataset_variant_id"], name): policy
@@ -562,10 +572,13 @@ def check_data(
                     f"consume the source file: {path.parent}"
                 )
             resolved = path.resolve()
-            if resolved in seen:
+            selections = seen.setdefault(resolved, set())
+            selection = (record["variable"], record["additional_parameters"].get("pressure_level"))
+            if selection in selections:
                 raise ValueError(f"Source file is listed more than once: {resolved}")
-            seen.add(resolved)
-            total_bytes += path.stat().st_size
+            if not selections:
+                total_bytes += path.stat().st_size
+            selections.add(selection)
 
         try:
             with open_files(record["file_paths"], variable=record["variable"]) as source:
@@ -817,7 +830,7 @@ def _ingest_data_unlocked(
         )
         selected = records
         records = [
-            _with_policy(r, settings, policies.get(tuple(r["file_paths"]))) for r in records
+            _with_policy(r, settings, policies.get(_policy_key(r))) for r in records
         ]
 
         print("Checking source data...")

@@ -137,7 +137,7 @@ def policy_grid(policy, requested=None):
     known = None
     if dataset == "era5_single_level":
         known = "era5"
-    elif dataset in ("carra_height", "carra_single_level"):
+    elif dataset in ("carra_height", "carra_single_level", "carra_pressure_level"):
         region = policy["additional_parameters"]["region"]
         known = f"carra-{region}"
     if known and requested and known != requested:
@@ -213,7 +213,9 @@ def estimate_file(path, cadence, policy=None, *, variable=None, grid_name=None, 
     if variable and record.get("variable", variable) != variable:
         raise ValueError("Selected variable conflicts with the management record")
     with xr.open_dataset(path) as ds:
-        source, _, kind = prepare_source(ds, variable=variable or record.get("variable"))
+        source, _, kind = prepare_source(
+            ds, variable=variable, record=record, metadata_only=True,
+        )
         record["grid_type"] = kind
         grid, crop = _source_window(source, record)
         return estimate_ingestion(Path(path).stat().st_size, grid, source.timestamp.values,

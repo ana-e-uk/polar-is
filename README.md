@@ -120,7 +120,7 @@ Spatial coarseness is relative to the original dataset resolution. For example, 
 
 All time intervals use UTC.
 
-## Avaliable datasets
+## Available datasets
 
 POLARIS currently defines the following datasets.
 
@@ -128,6 +128,12 @@ POLARIS currently defines the following datasets.
 |---|---|---|---|---|
 | ERA5 Single Levels | Copernicus CDS | 0.25° | Hourly | Temperature, surface pressure, snowfall, precipitation, sea surface temperature, and others |
 | CARRA Height Levels | Copernicus CDS | 2.5 km | Three-hourly analysis | Temperature and pressure at selected heights |
+| CARRA Single Levels | Copernicus CDS | 2.5 km | Three-hourly | 2 m temperature in the east and west domains |
+| CARRA Pressure Levels | Copernicus CDS | 2.5 km | Three-hourly | Cloud cover, geopotential and temperature at 70, 50, 30, 20 and 10 hPa in the east domain |
+| CERRA Single Levels | Copernicus CDS | 5.5 km | Three-hourly | Snow depth and snowmelt |
+| CERRA Daily | Copernicus CDS | 5.5 km | Daily | Total precipitation |
+| E-OBS Daily Ensemble Mean | Copernicus CDS | 0.1° | Daily | Mean air temperature |
+| MERRA-2 M2I1NXINT | NASA Earthdata | 0.5° latitude × 0.625° longitude | Hourly | Vertically integrated virtual potential temperature (THV) |
 | EMSST | NOAA NCEI | 0.25° | Daily | Sea surface temperature |
 | WHOI Climate Data Record | NOAA NCEI | 0.25° | Three-hourly | Sea surface temperature |
 | Combined | POLARIS | 0.25° by default | Daily | Variables shared by compatible datasets |

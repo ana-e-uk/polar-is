@@ -75,6 +75,19 @@ access:
       accumulated: [snowfall, snowmelt, total_precipitation]
     carra_height:
       average: [temperature, pressure]
+    carra_single_level:
+      average: [2m_temperature]
+    carra_pressure_level:
+      average: [cloud_cover, geopotential, temperature]
+    cerra_single_level:
+      average: [snow_depth]
+      accumulated: [snowmelt]
+    cerra_daily:
+      accumulated: [total_precipitation]
+    eobs_daily:
+      average: [mean_air_temperature]
+    merra2_m2i1nxint:
+      average: [vertically_integrated_virtual_potential_temperature]
 
 ############ dictionaries ###########
 name_docs: {
@@ -136,9 +149,52 @@ name_docs: {
         "region": ["east", "west"]
       },
       "temporal_sampling": ["3H", "1D"]
+    },
+    "carra_single_level": {
+      "display_name": "CARRA Single Levels",
+      "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [2.5], "units": "km"},
+      "variables": {"t2m": "2m_temperature"},
+      "additional_parameters": {"region": ["east", "west"]},
+      "temporal_sampling": ["3H"]
+    },
+    "carra_pressure_level": {
+      "display_name": "CARRA Pressure Levels (hPa)",
+      "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [2.5], "units": "km"},
+      "variables": {"ccl": "cloud_cover", "z": "geopotential", "t": "temperature"},
+      "additional_parameters": {"region": ["east", "west"], "pressure_level": [70, 50, 30, 20, 10]},
+      "temporal_sampling": ["3H"]
+    },
+    "cerra_single_level": {
+      "display_name": "CERRA Single Levels",
+      "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [5.5], "units": "km"},
+      "variables": {"sde": "snow_depth", "snom": "snowmelt"},
+      "additional_parameters": {},
+      "temporal_sampling": ["3H"]
+    },
+    "cerra_daily": {
+      "display_name": "CERRA Daily",
+      "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [5.5], "units": "km"},
+      "variables": {"tp": "total_precipitation"},
+      "additional_parameters": {},
+      "temporal_sampling": ["1D"]
+    },
+    "eobs_daily": {
+      "display_name": "E-OBS Daily Ensemble Mean",
+      "grid": {"type": "rectilinear", "name": "regular", "resolution": [0.1], "units": "degrees", "longitude_origin": -180},
+      "variables": {"tg": "mean_air_temperature"},
+      "additional_parameters": {},
+      "temporal_sampling": ["1D"]
     }
   },
-  "nasaearthdata": {},
+  "nasaearthdata": {
+    "merra2_m2i1nxint": {
+      "display_name": "MERRA-2 M2I1NXINT",
+      "grid": {"type": "rectilinear", "name": "regular", "resolution": ["0.5 x 0.625"], "units": "degrees"},
+      "variables": {"THV": "vertically_integrated_virtual_potential_temperature"},
+      "additional_parameters": {},
+      "temporal_sampling": ["1H"]
+    }
+  },
   "noaancei": {
     "emsst": {
       "display_name": "EMSST Acession 0187983",
@@ -193,6 +249,11 @@ frontend_titles:
     "polaris": "Combined datasets"
   }
   variable: {
+    "temperature": "Temperature",
+    "cloud_cover": "Cloud Cover",
+    "geopotential": "Geopotential",
+    "mean_air_temperature": "Mean Air Temperature",
+    "vertically_integrated_virtual_potential_temperature": "Vertically Integrated Virtual Potential Temperature",
     "sea_surface_temperature": "Sea Surface Temperature",
     "2m_temperature": "2 m Temperature",
     "ice_temperature_layer_1": "Ice Temperature Layer 1",
@@ -207,6 +268,9 @@ frontend_titles:
     "total_precipitation": "Total Precipitation"
   }
   resolution: {
+    "0.1": {"source": [0.1], "coarsen-2": [0.2], "coarsen-4": [0.4]},
+    "5.5": {"source": [5.5], "coarsen-2": [11.0], "coarsen-4": [22.0]},
+    "0.5 x 0.625": {"source": ["0.5 x 0.625"], "coarsen-2": ["1 x 1.25"], "coarsen-4": ["2 x 2.5"]},
     "0.25": {
       "source": [0.25],
       "coarsen-2": [0.5],

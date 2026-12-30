@@ -26,6 +26,8 @@ Different repositories may use different names for the same quantity. POLARIS us
 | `tp` | `total_precipitation` |
 
 Mappings are defined in `config.yaml` under `name_docs`.
+See [Add a repository](documentation/HOW_TO_add-new-repo.md) and
+[Add a dataset](documentation/HOW_TO_add-new-dataset.md) to register new local sources.
 
 A **data grid** defines the geographic locations of a dataset's spatial cells.
 
@@ -247,6 +249,14 @@ This policy retains the following products.
 The dataset identifiers must match the management policy.
 
 Each record specifies the files containing the observations. Multiple files in the same record must share a grid and units and be adjacent in time.
+
+A local file can appear in separate records for distinct variables and pressure levels.
+For CARRA pressure levels, specify `region` and a numeric `pressure_level` in hPa.
+Each selection has its own matching management policy. Local manifest inputs are preserved.
+
+Standardization converts absolute temperatures in Celsius to kelvin by adding 273.15
+after decoding packed values. It preserves missing values and leaves kelvin values unchanged.
+The conversion applies to new ingestion. Existing products keep their original units.
 
 **Remote repository.** Install the optional remote download dependencies.
 ```bash

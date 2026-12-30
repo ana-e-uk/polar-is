@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from functools import lru_cache
+import os
 from pathlib import Path
 
 import yaml
@@ -44,6 +45,17 @@ class Settings:
 def get_settings() -> Settings:
     with CONFIG_FILE.open() as file:
         raw = yaml.safe_load(file)
+
+    # Keep catalogs, queues, products and regridding assets in the same store.
+    if override := os.environ.get("POLARIS_DATA_ROOT"):
+        root = Path(override).expanduser().resolve()
+        original = Path(raw["products_dir"]).parent
+        for key, value in raw.items():
+            if isinstance(value, str) and Path(value).is_relative_to(original):
+                raw[key] = root / Path(value).relative_to(original)
+        cache = raw.get("combined_dataset", {}).get("cache_dir")
+        if cache:
+            raw["combined_dataset"]["cache_dir"] = root / Path(cache).relative_to(original)
 
     # Combined accepts any canonical variable. Actual contributors are
     # discovered from the ingested series, independently of these aliases.
