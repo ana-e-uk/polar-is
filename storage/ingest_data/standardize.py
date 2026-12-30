@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from polaris.config import get_settings
+from storage.catalog import canonical_parameters
 from storage.grid_topology import add_grid_topology
 from storage.hierarchy import utc_index
 from storage.ingest_data.downloaded_manifest import (
@@ -475,7 +476,7 @@ def prepare_source(source, *, record=None, variable=None, settings=None, metadat
         if variable not in source.data_vars:
             raise ValueError(f"Select one time/y/x variable from {list(source.data_vars)}")
         source = source[[variable]]
-        level = selector.get("additional_parameters", {}).get("pressure_level")
+        level = canonical_parameters(selector.get("additional_parameters", {})).get("pressure_level")
         if level is not None:
             source = _select_pressure_level(source, variable, level)
     data, info = inspect_grid(source)

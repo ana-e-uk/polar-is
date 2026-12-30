@@ -109,7 +109,7 @@ When a query requires observations that are missing from storage, POLARIS determ
 ### Query monitor
 `polaris/services/query_monitor.py`
 
-POLARIS records accepted queries. The query monitor analyzes this history to identify frequently used storage levels and candidates for removal or download.
+POLARIS logs submitted queries with `accepted` indicating admission to the job queue. The monitor considers both accepted and rejected requests it can plan. A search across datasets submits one `local_only` job per matching variant. These count toward retention only.
 
 [Query monitor](polaris/README.md#query-monitor)
 

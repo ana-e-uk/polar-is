@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchAvailability, fetchCatalog, runQuery } from "./api";
 import AvailabilityTable from "./AvailabilityTable";
 import PlotPanel from "./PlotPanel";
 import QueryControls from "./QueryControls";
 import RegionPicker from "./RegionPicker";
 import type { AvailabilityRow, Catalog, PlotLayout, PlotSnapshot, QueryForm, QueryResult } from "./types";
-import { datasetName, variableTitle } from "./titles";
+import { sourceName, variableTitle } from "./titles";
 
 const initialForm: QueryForm = {
   repository: "",
@@ -22,6 +22,27 @@ const initialForm: QueryForm = {
   predicate: "gt",
   filter_value: "",
 };
+
+function DataCitations({ citations, note }: { citations: string[]; note?: string | null }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  if (!citations.length) return null;
+  return <>
+    <button className="text-button citation-button" type="button" aria-haspopup="dialog"
+      onClick={() => dialog.current?.showModal()}>Data citations</button>
+    <dialog className="citation-dialog" ref={dialog} aria-labelledby="citation-title">
+      <div className="dialog-heading">
+        <h2 id="citation-title">Data citations</h2>
+        <form method="dialog"><button className="secondary-button" type="submit">Close</button></form>
+      </div>
+      {note && <p>{note}</p>}
+      {citations.map((citation) => <p key={citation}>
+        {citation.split(/(https?:\/\/[^\s]+[\w/])/g).map((part, index) =>
+          index % 2 ? <a key={index} href={part} target="_blank" rel="noreferrer">{part}</a> : part
+        )}
+      </p>)}
+    </dialog>
+  </>;
+}
 
 export default function App() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -67,24 +88,15 @@ export default function App() {
     if (!result) return [];
     return Array.from(new Set([...result.warnings, ...result.groups.flatMap((group) => group.warnings)]));
   }, [result]);
-  const displayedVariable = catalog && form.variable
-    ? variableTitle(catalog, form.variable)
+  const groups = [result, ...pinnedPlots.map((p) => p.result)].flatMap((r) => r?.groups ?? []);
+  const citations = Array.from(new Set(groups.flatMap((group) => group.citations)));
+  const citationNote = groups.find((group) => group.citation_note)?.citation_note;
+  const displayedVariable = catalog && resultQuery?.variable
+    ? variableTitle(catalog, resultQuery.variable)
     : "Choose a variable";
 
   async function submit() {
     setError("");
-    if (!form.variable || !form.time_start || !form.time_end) {
-      setError("Choose a variable and enter both dates before running the query.");
-      return;
-    }
-    if (form.region.west >= form.region.east || form.region.south >= form.region.north) {
-      setError("Enter a region where West is less than East and South is less than North.");
-      return;
-    }
-    if ((form.function === "find-time" || form.function === "find-area") && form.filter_value === "") {
-      setError("Enter a filter value for the selected find function.");
-      return;
-    }
     setLoading(true);
     setJobStatus("Submitting your query…");
     const submittedForm: QueryForm = {
@@ -152,6 +164,7 @@ export default function App() {
             <div className="result-wrap">
               <div className="result-heading">
                 <div><p className="eyebrow">Query result</p><h2>{displayedVariable}</h2></div>
+                <DataCitations citations={citations} note={citationNote} />
                 <button className="secondary-button" type="button" onClick={() => setShowMap(true)}>Change region</button>
               </div>
               {catalog && <PlotPanel result={result} query={resultQuery} loading={loading} catalog={catalog} pinnedPlots={pinnedPlots} layout={plotLayout} useSharedScale={useSharedScale} onPin={pinPlot} onUnpin={unpinPlot} />}
@@ -178,7 +191,7 @@ export default function App() {
           </section>
           {result?.groups.length ? <section className="downloads-section">
             <p className="eyebrow">Downloads</p>
-            {result.groups.map((group) => <section className="download-card" key={group.group_id}><div><strong>{catalog ? datasetName(catalog, group.source.repository, group.source.dataset) : group.source.dataset}</strong><span>{group.coverage.hit_count.toLocaleString()} covered cells</span></div><a href={group.download_url}>NetCDF</a></section>)}
+            {result.groups.map((group) => <section className="download-card" key={group.group_id}><div><strong>{catalog ? sourceName(group, catalog) : group.source.dataset}</strong><span>{group.coverage.hit_count.toLocaleString()} covered cells</span></div><a href={group.download_url}>NetCDF</a></section>)}
           </section> : null}
           {warnings.length > 0 && <section className="warnings" aria-live="polite"><h2>Coverage notes</h2><ul>{warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul></section>}
         </aside>}

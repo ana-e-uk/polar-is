@@ -17,12 +17,12 @@ from storage.grid_topology import CARRA_DOMAINS, domain_key, era5_axes
 from storage.hierarchy import FREQUENCIES, product_policy, union_levels
 from storage.ingest_data.estimate import estimate_provider_requests
 from storage.limits import storage_budget
-from storage.ingest_data.downloaded_manifest import append_downloaded_record
+from storage.ingest_data.downloaded_manifest import _read_jsonl, append_downloaded_record
 from storage.ingest_data.get_remote_data.repo_copernicusclimatedatastore import (
     executor as cds,
 )
-from storage.ingest_data.incremental import support_index
-from storage.ingest_data.product_partitions import _read_jsonl, dataset_variant_identity
+from storage.catalog_store import open_catalog
+from storage.ingest_data.product_partitions import dataset_variant_identity
 from storage.ingest_data.standardize import prepare_source
 
 EXECUTORS = {"copernicusclimatedatastore": cds}
@@ -123,8 +123,9 @@ def _variable_key(record, settings):
 
 def registered_grids(settings):
     """Index each managed variable's original grid and timestamp phase across all tiles."""
-    return {(domain_key(r), dataset_variant_identity(r)[0], r["variable"]): r
-            for r in _read_jsonl(support_index(settings))}
+    with open_catalog(settings) as catalog:
+        return {(domain_key(r), r["dataset_variant_id"], r["variable"]): r
+                for r in catalog.variables()}
 
 
 def provider_grid(record, settings, registered):
@@ -153,9 +154,9 @@ def provider_grid(record, settings, registered):
 
 def merge_policies(records, settings):
     """Apply the union of levels for a variable to every shard in the batch."""
-    saved = {(r["dataset_variant_id"], var): policy
-             for r in _read_jsonl(settings.datasets_catalog)
-             for var, policy in r["variables"].items()}
+    with open_catalog(settings) as catalog:
+        saved = {(r["dataset_variant_id"], var): policy
+                 for r in catalog.datasets() for var, policy in r["variables"].items()}
     levels, unique = {}, {}
     for record in records:
         key = _variable_key(record, settings)
@@ -190,7 +191,8 @@ def _plan_batch(records, settings):
         gid, _ = provider_grid(record, settings, registered)
         geometry = domain_key(record)
         costs = estimate_provider_requests(record, requests, settings,
-                                           reuse_grid=bool(gid) or geometry in charged)
+                                           reuse_grid=bool(gid) or geometry in charged,
+                                           reuse_catalog=bool(charged) or settings.catalog_db.is_file())
         charged.add(geometry)
         for req, (observations, transfer, added) in zip(requests, costs, strict=True):
             estimates[req.request_id] = dict(

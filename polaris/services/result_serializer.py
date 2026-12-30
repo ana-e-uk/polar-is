@@ -153,8 +153,17 @@ def serialize_group(
         group.source.dataset, {}
     )
     resolved_url = download_url(group) if callable(download_url) else download_url
+    citations = []
+    for repository, dataset in group.contributors or ((group.source.repository, group.source.dataset),):
+        definition = settings.name_docs.get(repository, {}).get(dataset, {})
+        citations.append(definition.get("citation") or f"{repository} / {dataset}")
     return {
         "group_id": group.group_id,
+        "citations": list(dict.fromkeys(citations)),
+        "citation_note": (
+            "Combined citations cover the selected days. Some sources may contribute only outside the selected region."
+            if group.contributors else None
+        ),
         "source": asdict(group.source),
         "units": group.units,
         "warnings": list(group.warnings),

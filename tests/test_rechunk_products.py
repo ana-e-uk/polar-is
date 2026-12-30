@@ -1,5 +1,5 @@
-import json
-from types import SimpleNamespace
+from test_ingest_data import _settings, _write_existing_store
+from tests.catalog_fixtures import read_products
 
 import numpy as np
 import xarray as xr
@@ -8,9 +8,8 @@ from tests.update_rechunk_products import rechunk_products
 
 
 def test_rechunk_products_preserves_values_and_bounds_spatial_chunks(tmp_path):
-    product_index = tmp_path / "metadata.jsonl"
-    product_path = tmp_path / "products" / "source.nc"
-    product_path.parent.mkdir()
+    settings = _settings(tmp_path)
+    product_path = _write_existing_store(settings, create_product=True)
     original = xr.Dataset({
         "value": (
             ("timestamp", "y", "x"),
@@ -21,14 +20,11 @@ def test_rechunk_products_preserves_values_and_bounds_spatial_chunks(tmp_path):
         product_path,
         encoding={"value": {"chunksizes": (1, 32, 64)}},
     )
-    product_index.write_text(json.dumps({
-        "relative_path": "products/source.nc",
-    }) + "\n")
-    settings = SimpleNamespace(product_index=product_index)
-
     paths = rechunk_products(settings, target_chunk_bytes=16 * 1024)
 
     assert paths == (product_path,)
+    row, = read_products(settings)
+    assert row["size_bytes"] == product_path.stat().st_size and row["revision"]
     with xr.open_dataset(product_path) as rewritten:
         xr.testing.assert_equal(rewritten, original)
         assert rewritten["value"].encoding["chunksizes"] == (2, 32, 64)

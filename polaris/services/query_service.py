@@ -249,7 +249,7 @@ def reviewed_download(query, settings):
 
 
 def validate_job_request(
-    query: dict[str, Any], outputs: Iterable[str], settings: Settings
+    query: dict[str, Any], outputs: Iterable[str], settings: Settings, *, local_only=False
 ) -> tuple[str, ...]:
     """Validate a job before it enters the bounded worker queue."""
     requested = tuple(dict.fromkeys(outputs))
@@ -266,7 +266,7 @@ def validate_job_request(
 
     with store_snapshot(settings):
         plan = _bounded_plan(normalized, settings)
-        if not plan.coverage.unmatched_miss_set and not any(g.miss_set for g in plan.coverage.groups):
+        if local_only or (not plan.coverage.unmatched_miss_set and not any(g.miss_set for g in plan.coverage.groups)):
             _enforce_query_limits(_estimate_plan(plan, settings, None))
     return requested
 

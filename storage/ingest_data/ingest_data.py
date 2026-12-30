@@ -8,8 +8,8 @@ import math
 import os
 import shutil
 import socket
+import sqlite3
 import sys
-from collections import Counter
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +24,9 @@ from storage.catalog import (
     DatasetCatalogRecord,
     GridCatalogRecord,
     ProductIndexRecord,
+    canonical_parameters,
 )
+from storage.catalog_store import open_catalog
 from storage.grid_topology import canonical_grid_id, domain_key
 from storage.hierarchy import normalize_temporal_resolution, product_policy, union_levels
 from storage.ingest_data.aggregate_data import (
@@ -33,11 +35,13 @@ from storage.ingest_data.aggregate_data import (
 )
 from storage.ingest_data.downloaded_manifest import (
     DownloadedManifestChangedError,
+    _read_jsonl,
     consume_downloaded_records,
     downloaded_manifest_lock,
 )
-from storage.ingest_data.incremental import check_cadence, resolve_grid, support_index
+from storage.ingest_data.incremental import check_cadence, resolve_grid
 from storage.ingest_data.product_partitions import dataset_variant_identity, variable_metadata
+from storage.ingest_data.publication import store_snapshot
 from storage.limits import storage_bytes
 from storage.ingest_data.standardize import (
     open_files,
@@ -70,30 +74,13 @@ def _gibibytes(value: int) -> float:
     return value / 2**30
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    records = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise ValueError(
-                f"Invalid JSON in {path} at line {line_number}: {error}"
-            ) from error
-        if not isinstance(record, dict):
-            raise ValueError(f"Expected a JSON object in {path} at line {line_number}")
-        records.append(record)
-    return records
-
-
 def _normalize_parameters(record: dict[str, Any]) -> dict[str, Any]:
     """Use the same selector spelling for management policies and downloaded files."""
     result = dict(record)
     if "additional_parameters" not in result and "additional_params" in result:
         result["additional_parameters"] = result.pop("additional_params")
+    if isinstance(result.get("additional_parameters"), dict):
+        result["additional_parameters"] = canonical_parameters(result["additional_parameters"])
     return result
 
 
@@ -335,49 +322,51 @@ def _resolved_storage_path(storage_root: Path, relative_path: Any) -> Path:
 def validate_existing_store(
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
-    """Validate an existing product index before consuming another batch."""
+    """Run an explicit integrity audit of all catalog records and managed files."""
     settings = settings or get_settings()
     storage_root = settings.products_dir.parent
-    index = _read_jsonl(settings.product_index)
+    try:
+        with open_catalog(settings) as catalog:
+            support = catalog.validated_support_paths()
+            index = catalog.products()
+            datasets = catalog.datasets()
+            grids = catalog.grids()
+    except (sqlite3.DatabaseError, ValueError, TypeError) as error:
+        raise IngestionStateError(f"Invalid existing catalog: {error}") from error
     product_files = {
         path.resolve() for path in settings.products_dir.rglob("*") if path.is_file()
     }
-    support = _read_jsonl(support_index(settings))
+    support_paths = set()
     for item in support:
-        if not _resolved_storage_path(storage_root, item["relative_path"]).is_file():
+        path = _resolved_storage_path(storage_root, item["relative_path"])
+        support_paths.add(path)
+        if not path.is_file():
             raise IngestionStateError(f"Missing continuation support for {item['series_id']}")
+        if path.stat().st_size != item["size_bytes"]:
+            raise IngestionStateError(f"Incorrect continuation support size: {path}")
     if not index and not support:
         catalog_assets = {
             path.resolve()
             for path in (
-                settings.datasets_catalog,
-                settings.grids_catalog,
+                storage_root / "catalogs" / "datasets.jsonl",
+                storage_root / "catalogs" / "grids.jsonl",
+                *(storage_root / "support").rglob("*"),
                 *settings.grids_dir.rglob("*"),
                 *settings.bucket_lookup_dir.rglob("*"),
             )
             if path.is_file() and path.stat().st_size > 0
         }
         orphaned_assets = product_files | catalog_assets
-        if orphaned_assets:
+        if orphaned_assets or datasets or grids:
             raise IngestionStateError(
                 "Storage assets exist without a nonempty product index: "
                 f"{sorted(str(path) for path in orphaned_assets)[:10]}"
             )
         return []
 
-    datasets = _read_jsonl(settings.datasets_catalog)
-    grids = _read_jsonl(settings.grids_catalog)
-    if not datasets:
-        raise IngestionStateError(
-            f"Existing product index has no dataset catalog: {settings.datasets_catalog}"
-        )
-    if not grids:
-        raise IngestionStateError(
-            f"Existing product index has no grid catalog: {settings.grids_catalog}"
-        )
-
     try:
-        dataset_records = [DatasetCatalogRecord.from_dict(record) for record in datasets]
+        for record in datasets:
+            DatasetCatalogRecord.from_dict(record)
         grid_records = [GridCatalogRecord.from_dict(record) for record in grids]
         product_records = [ProductIndexRecord.from_dict(record) for record in index]
     except (TypeError, ValueError) as error:
@@ -385,34 +374,20 @@ def validate_existing_store(
             f"Invalid existing catalog or product-index record: {error}"
         ) from error
 
-    dataset_ids = {record.dataset_variant_id for record in dataset_records}
-    grid_ids = {record.grid_id for record in grid_records}
     series_ids = {item["series_id"] for item in support}
-    for item in support:
-        if (
-            dataset_variant_identity(item)[0] not in dataset_ids
-            or item["grid_id"] not in grid_ids
-        ):
-            raise IngestionStateError(
-                "Continuation support references an unknown dataset or grid"
-            )
-    for record in product_records:
-        if record.dataset_variant_id not in dataset_ids:
-            raise IngestionStateError(
-                "Product index references an unknown dataset variant: "
-                f"{record.dataset_variant_id}"
-            )
-        if record.grid_id not in grid_ids:
-            raise IngestionStateError(
-                f"Product index references an unknown grid: {record.grid_id}"
-            )
 
-    indexed_paths = {
-        _resolved_storage_path(storage_root, record.relative_path) for record in product_records
-    }
-    missing = sorted(str(path) for path in indexed_paths if not path.is_file())
-    if missing:
-        raise IngestionStateError(f"Existing index references missing products: {missing[:10]}")
+    unindexed_support = [p for p in (storage_root / "support").rglob("*")
+                         if p.is_file() and p.resolve() not in support_paths]
+    if unindexed_support:
+        raise IngestionStateError(f"Unindexed continuation files exist: {unindexed_support[:10]}")
+    indexed_paths = set()
+    for record in product_records:
+        path = _resolved_storage_path(storage_root, record.relative_path)
+        indexed_paths.add(path)
+        if not path.is_file():
+            raise IngestionStateError(f"Existing index references missing products: {path}")
+        if path.stat().st_size != record.size_bytes:
+            raise IngestionStateError(f"Incorrect product size: {path}")
     orphaned = sorted(str(path) for path in product_files - indexed_paths)
     if orphaned:
         raise IngestionStateError(f"Unindexed product files exist: {orphaned[:10]}")
@@ -443,6 +418,22 @@ def validate_existing_store(
     if any(row["series_id"] not in series_ids for row in index):
         raise IngestionStateError("Product lacks continuation support")
     return index
+
+
+def _check_catalog(settings):
+    """Check the catalog header before consuming inputs without walking existing tiles."""
+    if not settings.catalog_db.exists():
+        support = settings.products_dir.parent / "support"
+        folders = (settings.products_dir, support, settings.grids_dir, settings.bucket_lookup_dir)
+        if any(folder.is_dir() and any(folder.iterdir()) for folder in folders) or any(
+            (settings.catalogs_dir / name).exists() for name in ("datasets.jsonl", "grids.jsonl")
+        ):
+            raise IngestionStateError("Storage assets exist without a nonempty product index")
+    try:
+        with open_catalog(settings) as catalog:
+            catalog.partition_count()
+    except (sqlite3.DatabaseError, ValueError, TypeError) as error:
+        raise IngestionStateError(f"Invalid existing catalog: {error}") from error
 
 
 def prep_storage(settings: Settings | None = None) -> None:
@@ -482,12 +473,7 @@ def prep_storage(settings: Settings | None = None) -> None:
             f"recover it before starting another batch: {displayed}"
         )
 
-    existing_index = validate_existing_store(settings)
-    if existing_index:
-        print(
-            f"Validated {len(existing_index)} existing product partition(s); "
-            "this batch will be incremental."
-        )
+    _check_catalog(settings)
 
 
 def _validate_record(record: dict[str, Any], number: int) -> None:
@@ -504,11 +490,10 @@ def _with_policy(record, settings, policy):
         variant_id = dataset_variant_identity(record)[0]
         definition = settings.name_docs[record["repository"]][record["dataset"]]
         canonical = definition["variables"][record["variable"]]
-        for row in _read_jsonl(settings.datasets_catalog):
-            if row["dataset_variant_id"] == variant_id and canonical in row["variables"]:
-                saved = row["variables"][canonical]
-                policy = {k: saved[k] for k in ("aggregation", "levels")}
-                break
+        with open_catalog(settings) as catalog:
+            saved = catalog.policy(variant_id, canonical)
+        if saved:
+            policy = {k: saved[k] for k in ("aggregation", "levels")}
     return {**record, **(policy or {})}
 
 
@@ -519,25 +504,26 @@ def check_data(
     """Validate one ingestion batch and return records plus source bytes."""
     settings = settings or get_settings()
     if records is None:
-        records = [
-            _normalize_record(record) for record in _read_jsonl(settings.downloaded_data_)
-        ]
+        records = _read_jsonl(settings.downloaded_data_)
+    records = [_normalize_record(record) for record in records]
     if not records:
         raise IngestionStateError(f"No records found in {settings.downloaded_data_}")
 
     seen: dict[Path, set[tuple]] = {}
     total_bytes = 0
+    with open_catalog(settings) as catalog:
+        datasets = catalog.datasets()
+        fields = catalog.variables()
     known = {
         (row["dataset_variant_id"], name): policy
-        for row in _read_jsonl(settings.datasets_catalog)
+        for row in datasets
         for name, policy in row["variables"].items()
     }
-    support = _read_jsonl(support_index(settings))
     phases = {
-        (dataset_variant_identity(row)[0], row["variable"]): row["phase_seconds"]
-        for row in support
+        (row["dataset_variant_id"], row["variable"]): row["phase_seconds"]
+        for row in fields
     }
-    grids = {domain_key(row): row["grid_id"] for row in support}
+    grids = {domain_key(row): row["grid_id"] for row in fields}
     new_times = {}
     record_keys = []
 
@@ -655,13 +641,14 @@ def check_disk_capacity(
     storage_root = settings.products_dir.parent
     storage_root.mkdir(parents=True, exist_ok=True)
     usage = (disk_usage or shutil.disk_usage)(storage_root)
-    required = math.ceil(input_bytes * multiplier)
+    snapshot = settings.catalog_db.stat().st_size if settings.catalog_db.is_file() else 0
+    required = math.ceil(input_bytes * multiplier) + snapshot
     if usage.free < required:
         raise InsufficientStorageError(
             f"Insufficient free space on {storage_root}: "
             f"{_gibibytes(usage.free):.2f} GiB free, "
             f"{_gibibytes(required):.2f} GiB required "
-            f"({multiplier:g}x raw input)"
+            f"({multiplier:g}x raw input plus the catalog snapshot)"
         )
     print(
         f"PASS: {_gibibytes(usage.free):.2f} GiB free; {_gibibytes(required):.2f} GiB required"
@@ -694,26 +681,12 @@ def verify_aggregate(
     settings: Settings | None = None,
     written_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify catalogs, all indexed product paths, and intermediate cleanup."""
+    """Report committed totals after staged validation and verify intermediate cleanup."""
     settings = settings or get_settings()
-    index = validate_existing_store(settings)
-    if not index and not _read_jsonl(support_index(settings)):
-        raise IngestionStateError("No product or continuation support was written")
-
-    storage_root = settings.products_dir.parent
-    paths = [
-        _resolved_storage_path(storage_root, record.get("relative_path")) for record in index
-    ]
-    if written_records:
-        missing_new = [
-            str(_resolved_storage_path(storage_root, record.get("relative_path")))
-            for record in written_records
-            if not _resolved_storage_path(storage_root, record.get("relative_path")).is_file()
-        ]
-        if missing_new:
-            raise IngestionStateError(
-                f"New product records reference missing files: {missing_new[:20]}"
-            )
+    with open_catalog(settings) as catalog:
+        totals = catalog.product_totals()
+        if not totals and not catalog.has_support():
+            raise IngestionStateError("No product or continuation support was written")
 
     if (
         settings.standardized_data_.exists()
@@ -732,17 +705,15 @@ def verify_aggregate(
             f"Standardized files remain after aggregation: {leftovers[:20]}"
         )
 
-    counts = Counter(
-        (record["temporal_resolution"], record["coarseness_factor"]) for record in index
-    )
-    total_bytes = sum(path.stat().st_size for path in paths)
+    counts = {(unit, factor): files for unit, factor, files, _ in totals}
+    total_bytes = sum(row["bytes"] for row in totals)
     result = {
-        "partitions": len(index),
+        "partitions": sum(counts.values()),
         "new_partitions": len(written_records or ()),
         "product_bytes": total_bytes,
-        "product_counts": dict(counts),
+        "product_counts": counts,
     }
-    print(f"PASS: {len(index)} indexed product partition(s)")
+    print(f"PASS: {result['partitions']} indexed product partition(s)")
     print(f"Product size: {_gibibytes(total_bytes):.2f} GiB")
     for key, count in sorted(counts.items()):
         print(f"{key}: {count}")
@@ -765,10 +736,11 @@ def _finish_ingestion(settings):
         )
         raise
     # Tightening the coverage threshold may only withdraw products.
-    if combined or (
-        settings.combined_dataset.get("enabled")
-        and len(_read_jsonl(settings.product_index)) != result["partitions"]
-    ):
+    needs_review = bool(combined)
+    if not needs_review and settings.combined_dataset.get("enabled"):
+        with open_catalog(settings) as catalog:
+            needs_review = catalog.partition_count() != result["partitions"]
+    if needs_review:
         result = verify_aggregate(settings, written + combined)
     after = storage_bytes(settings)
     print(f"Managed storage change: {after - before:+,} bytes ({after:,} bytes total)")
@@ -895,7 +867,7 @@ def resume_aggregation(*, settings=None):
     """Retry an interrupted aggregation from its verified standardized checkpoint."""
     settings = settings or get_settings()
     with _ingestion_lock(settings):
-        validate_existing_store(settings)
+        _check_catalog(settings)
         checkpoint = _read_jsonl(settings.standardized_data_)
         if not checkpoint:
             raise IngestionStateError("No standardized checkpoint to resume")
@@ -926,10 +898,22 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Import existing local files without consuming the originals.",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--resume", action="store_true", help="Retry a standardized checkpoint."
     )
+    mode.add_argument(
+        "--validate-store", action="store_true", help="Audit all catalog records and files without ingesting."
+    )
     arguments = parser.parse_args(argv)
+    if arguments.validate_store:
+        if arguments.data_to_manage or arguments.downloaded_manifest:
+            parser.error("--validate-store cannot select new inputs")
+        settings = get_settings()
+        with store_snapshot(settings):
+            rows = validate_existing_store(settings)
+        print(f"PASS: audited {len(rows)} product partition(s) and continuation support")
+        return 0
     if arguments.resume:
         if arguments.data_to_manage or arguments.downloaded_manifest:
             parser.error("--resume cannot select new inputs")

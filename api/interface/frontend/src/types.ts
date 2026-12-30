@@ -121,6 +121,8 @@ type DownloadData = {
 
 export type ResultGroup = {
   group_id: string;
+  citations: string[];
+  citation_note?: string | null;
   source: {
     repository: string;
     dataset: string;

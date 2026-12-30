@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import statistics
 import subprocess
 import tempfile
@@ -164,13 +166,21 @@ def _tree_metrics(repository: Path, version: str) -> dict[str, Any]:
         products = list((data / "products").rglob("*.nc"))
         grids = list((data / "catalogs" / "grids").glob("*.nc"))
         lookups = list((data / "bucket_lookup").glob("*.jsonl"))
-        metadata = [data / "metadata.jsonl", data / "catalogs" / "grids.jsonl",
-                    data / "catalogs" / "datasets.jsonl"]
+        managed_roots.append(data / "support")
+        metadata = [data / "catalog.sqlite"]
 
     def files_under(roots):
         return [path for root in roots if root.exists() for path in root.rglob("*") if path.is_file()]
 
     managed_files = files_under(managed_roots)
+    if version == "old":
+        records = sum(sum(bool(line.strip()) for line in path.read_text().splitlines()) for path in metadata)
+    else:
+        records = 0
+        if metadata[0].is_file():
+            managed_files.extend(metadata)
+            with closing(sqlite3.connect(metadata[0].resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                records = db.execute("SELECT count(*) FROM partitions").fetchone()[0]
     all_files = [path for path in data.rglob("*") if path.is_file()]
     return {
         "managed_bytes": sum(path.stat().st_size for path in managed_files),
@@ -180,10 +190,7 @@ def _tree_metrics(repository: Path, version: str) -> dict[str, Any]:
         "grid_files": len(grids),
         "lookup_files": len(lookups),
         "metadata_files": len([path for path in metadata if path.is_file()]),
-        "metadata_records": sum(
-            len([line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()])
-            for path in metadata if path.is_file()
-        ),
+        "metadata_records": records,
     }
 
 

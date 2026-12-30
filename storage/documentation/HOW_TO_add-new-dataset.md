@@ -91,8 +91,8 @@ export POLARIS_DATA_ROOT="$PWD/trial/data"
 .venv/bin/python -m pytest -q tests/test_local_datasets.py tests/test_query.py
 ```
 
-Check `catalogs/datasets.jsonl` for the expected variants and fields, then
-check `metadata.jsonl` for coverage. Compare a small query with the original
+Check the `datasets`, `variables` and `partitions` tables in `catalog.sqlite`
+for the expected fields and coverage. Compare a small query with the original
 file at the same time, grid cell and pressure. See the [ingestion guide](../README.md)
 for estimates, retention and resuming a checkpoint.
 

@@ -18,7 +18,8 @@ from polaris.services.acquisition import plan_download
 from polaris.services.job_service import job_service
 from polaris.services.query_log import append_query_log
 from polaris.services.query_monitor import apply_plan, propose
-from storage.ingest_data.product_partitions import _read_jsonl
+from tests.catalog_fixtures import read_datasets, read_products
+from storage.ingest_data.downloaded_manifest import _read_jsonl
 from storage.limits import storage_bytes
 from storage.query_data.executor import execute_query
 from .local_data import CDS, ERA, check, ingest, levels, query, record, reference, source_path, store
@@ -113,7 +114,7 @@ def test_decisions_only_missing_data_and_expiry(service, era):
     assert len(archive.calls) == 1
     exact = decide(client, submit(client, fine), "download")
     check(exact["result"]["groups"][0]["data"]["values"], reference(era, 8)[:2].ravel())
-    assert _read_jsonl(s.datasets_catalog)[0]["variables"]["2m_temperature"]["levels"] == levels(
+    assert read_datasets(s)[0]["variables"]["2m_temperature"]["levels"] == levels(
         (1, "day"), (1, "source"))
     pending = submit(client, two, ("plot-json", "png", "netcdf"))
     assert pending["proposal"]["records"][0]["remote"]["start"] == "2025-01-02"
@@ -156,16 +157,16 @@ def test_monitor_approval_and_limits(service, tmp_path, era):
     for age, unit in [(90, "Hour"), (0, "Day")]:
         append_query_log(s.query_log, job_id=str(age), owner="test", query=query(time_unit=unit),
                          outputs=("netcdf",), submitted_at=now-timedelta(days=age), client="api")
-    before = s.product_index.read_bytes()
+    before = s.catalog_db.read_bytes()
     s.access.update(total_storage_bytes=(storage_bytes(s)-1)*4//3)
     plan = propose(s, now=now)
     assert plan["queries"] == 2
     assert plan["remove"][0]["score"] == .125 and plan["retain"][0]["score"] == 1
     with pytest.raises(ValueError, match="approval"):
         apply_plan(plan, None, s)
-    assert before == s.product_index.read_bytes()
+    assert before == s.catalog_db.read_bytes()
     apply_plan(plan, plan["id"], s)
-    assert [row["temporal_resolution"] for row in _read_jsonl(s.product_index)] == ["Day"]
+    assert [row["temporal_resolution"] for row in read_products(s)] == ["Day"]
     check(execute_query(query(), s).groups[0].data["2m_temperature"], reference(day).mean(0)[None])
     s.access.update(total_storage_bytes=1_000_000_000, download_limit_percent=0)
     assert propose(s)["deferred"]
@@ -199,7 +200,7 @@ def test_historical_native_download_is_explicit_and_reusable(service, tmp_path, 
     assert not archive.calls
     result = decide(client, pending, "download")
     check(result["result"]["groups"][0]["data"]["values"], reference(era, 2)[:24, 0, 0])
-    saved = _read_jsonl(s.datasets_catalog)[0]["variables"]["2m_temperature"]["levels"]
+    saved = read_datasets(s)[0]["variables"]["2m_temperature"]["levels"]
     assert [v["years"] for v in saved if "years" in v] == [["current", 2025]]
     assert submit(client, corner)["status"] == "completed"
     assert len(archive.calls) == 1
@@ -225,11 +226,11 @@ def test_default_native_years_survive_approval_and_retirement(service, tmp_path,
     plan = propose(s)
     assert plan["remove"][0]["level"]["years"] == ["current"]
     apply_plan(plan, plan["id"], s)
-    retained = _read_jsonl(s.datasets_catalog)[0]["variables"]["2m_temperature"]["levels"]
+    retained = read_datasets(s)[0]["variables"]["2m_temperature"]["levels"]
     assert not any("years" in level for level in retained)
 
 
-def test_cli_download_and_plot(service, tmp_path, era, monkeypatch):
+def test_cli_download_and_plot(service, tmp_path, era, monkeypatch, capsys):
     client, s, archive = service
     ingest(s, record(tmp_path / "input.nc", era))
 
@@ -244,7 +245,9 @@ def test_cli_download_and_plot(service, tmp_path, era, monkeypatch):
     shell.onecmd(f"data_object temp {CDS} {ERA} 2m_temperature "
                  "2025-01-01 2025-01-03 Day 52 53.75 10 11.75 1 mean")
     shell.onecmd("download temp")
+    assert s.name_docs[CDS][ERA]["citation"] in capsys.readouterr().out
     shell.onecmd("plot temp timeseries")
+    assert s.name_docs[CDS][ERA]["citation"] in capsys.readouterr().out
     with xr.open_dataset(next(shell.output_directory.glob("*.nc"))) as result:
         check(result["2m_temperature"], reference(era).reshape(3, 24, 8, 8).mean(1))
     assert next(shell.output_directory.glob("*.png")).read_bytes().startswith(b"\x89PNG")

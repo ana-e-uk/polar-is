@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
 import numpy as np
 import pandas as pd
@@ -13,6 +12,7 @@ import xarray as xr
 from storage.catalog import (
     DatasetCatalogRecord,
     ProductIndexRecord,
+    canonical_parameters,
     stable_128_bit_id,
 )
 from storage.hierarchy import (
@@ -24,54 +24,18 @@ from storage.hierarchy import (
     time_ranges,
     union_levels,
 )
-from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
-
-METADATA_SCHEMA_VERSION = 1
+from storage.ingest_data.publication import store_path
 
 
 def dataset_variant_identity(record: dict) -> tuple[str, dict]:
     """Return a stable dataset-variant ID and normalized parameters."""
-    parameters = record.get("additional_parameters", record.get("additional_params")) or {}
+    parameters = canonical_parameters(record.get("additional_parameters", record.get("additional_params")) or {})
     identity = {
         "repository": record.get("repository", "unknown"),
         "dataset": record["dataset"],
         "additional_parameters": parameters,
     }
-    return stable_128_bit_id(identity), dict(parameters)
-
-
-def _read_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-
-
-def _upsert_dataset_record(path: Path, record: DatasetCatalogRecord) -> None:
-    """Add a variant or merge another variable into its catalog record."""
-    existing = _read_jsonl(path)
-    replacement = record.to_dict()
-    for index, item in enumerate(existing):
-        if item["dataset_variant_id"] != record.dataset_variant_id:
-            continue
-        for name in ("repository", "dataset", "additional_parameters"):
-            if item[name] != replacement[name]:
-                raise ValueError(
-                    f"Dataset variant {record.dataset_variant_id} has conflicting {name}"
-                )
-        replacement = {
-            **item,
-            "variables": {**item.get("variables", {}), **record.variables},
-        }
-        existing[index] = replacement
-        break
-    else:
-        existing.append(replacement)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _write_jsonl_atomically(path, existing)
+    return stable_128_bit_id(identity), parameters
 
 
 def _time_partition_groups(
@@ -147,20 +111,15 @@ def variable_metadata(record, previous, settings):
     return metadata
 
 
-def register_variable(record, settings):
+def register_variable(record, settings, catalog):
     """Persist the union of requested storage levels for this variant and variable."""
     variant_id, parameters = dataset_variant_identity(record)
     variable = record["variable"]
-    previous = None
-    for row in _read_jsonl(settings.datasets_catalog):
-        if row["dataset_variant_id"] == variant_id and variable in row["variables"]:
-            previous = row["variables"][variable]
-            break
+    previous = catalog.policy(variant_id, variable)
     metadata = variable_metadata(record, previous, settings)
     if metadata == previous:
         return metadata["levels"]
-    _upsert_dataset_record(
-        settings.datasets_catalog,
+    catalog.save_variable(
         DatasetCatalogRecord(
             variant_id,
             record["repository"],
@@ -169,6 +128,7 @@ def register_variable(record, settings):
             {variable: metadata},
             record.get("display_name"),
         ),
+        record, metadata,
     )
     return metadata["levels"]
 
@@ -231,7 +191,7 @@ def _compact_product(part, expected, record, factor):
     return part, bounds
 
 
-def write_product_partitions(data, record, level, settings, *, existing_only=False):
+def write_product_partitions(data, record, level, settings, catalog, *, existing_only=False):
     """Publish stable tile and calendar identities independently for each level."""
     variant_id, _ = dataset_variant_identity(record)
     variable = record["variable"]
@@ -242,9 +202,7 @@ def write_product_partitions(data, record, level, settings, *, existing_only=Fal
     expected = expected_counts(record["shape"], coarseness_factor)
     replace = coarseness_factor == 1 and temporal_resolution == record["temporal_resolution"]
     stored = data.drop_vars([c for c in data.coords if c != "timestamp"])
-    existing = {row["partition_id"]: row for row in _read_jsonl(settings.product_index)}
     written = []
-    removed = False
     for label, indices in _time_partition_groups(stored, time_unit):
         identity = dict(
             series_id=record["series_id"],
@@ -255,7 +213,8 @@ def write_product_partitions(data, record, level, settings, *, existing_only=Fal
             version=AGGREGATION_VERSION,
         )
         pid = stable_128_bit_id(identity)
-        if existing_only and pid not in existing:
+        existing = catalog.products(pid=pid)
+        if existing_only and not existing:
             continue
         part = stored.isel(timestamp=indices).load()
         relative = PurePosixPath(
@@ -266,19 +225,20 @@ def write_product_partitions(data, record, level, settings, *, existing_only=Fal
             f"coarsen_{coarseness_factor}",
             f"{label}_{pid}.nc",
         ).as_posix()
-        path = settings.products_dir.parent / relative
-        if pid in existing and not record.get("combined"):
+        if existing and existing[0]["relative_path"] != relative:
+            raise ValueError(f"Unexpected product path for {pid}")
+        path = store_path(settings, relative, required=bool(existing))
+        if existing and not record.get("combined"):
             part = _merge_cells(
-                part, path, existing[pid], expected, record, coarseness_factor, replace, existing_only
+                part, path, existing[0], expected, record, coarseness_factor, replace, existing_only
             )
             if part is None:
                 continue
         compact = _compact_product(part, expected, record, coarseness_factor)
         if compact is None:
-            if pid in existing and record.get("combined"):
+            if existing and record.get("combined"):
                 path.unlink()
-                del existing[pid]
-                removed = True
+                catalog.delete_product(pid)
             continue
         part, bounds = compact
         part.attrs = dict(
@@ -319,12 +279,8 @@ def write_product_partitions(data, record, level, settings, *, existing_only=Fal
             time_ranges=time_ranges(timestamps, temporal_resolution),
             statistics=sorted(part.data_vars),
         ).to_dict()
-        existing[pid] = row
+        catalog.save_product(row)
         written.append(row)
-    if written or removed:
-        _write_jsonl_atomically(
-            settings.product_index, sorted(existing.values(), key=lambda r: r["partition_id"])
-        )
     return written
 
 

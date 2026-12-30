@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 
 from polaris.config import get_settings
 from storage.catalog import stable_128_bit_id
+from storage.catalog_store import open_catalog
+from storage.hierarchy import FREQUENCIES
 from storage.ingest_data.publication import store_snapshot
 from storage.query_data.layout import open_block, samples_per_period
 from storage.query_data.reads import read_points
@@ -50,6 +53,7 @@ class GroupResult:
     hit_set: frozenset[tuple[str, datetime]]
     miss_set: frozenset[tuple[str, datetime]]
     warnings: tuple[str, ...]
+    contributors: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -389,6 +393,32 @@ def execute_query(query, settings=None, output_dir=None, *, approximate=False):
         return execute_plan(plan, settings, output_dir)
 
 
+def _contributors(group, layout, settings):
+    """Attribute combined values to the source datasets for the selected days."""
+    config = settings.combined_dataset
+    if (group.repository, group.dataset) != (config.get("repository"), config.get("dataset")):
+        return ()
+    sources = set()
+    months = defaultdict(set)
+    runs = {(ref.block, ref.stamp, ref.length) for sel in layout.selections for ref in sel.inputs}
+    for block, stamp, length in runs:
+        row = group.blocks[block]
+        if "contributors" in row:
+            sources.update(row["contributors"])
+            continue
+        stop = stamp + length * pd.tseries.frequencies.to_offset(FREQUENCIES[row["cadence"]])
+        for date in pd.date_range(stamp, stop, inclusive="left"):
+            day = date.date().isoformat()
+            months[row["series_id"], day[:7]].add(day)
+    if months:
+        with open_catalog(settings) as catalog:
+            for (series, month), days in months.items():
+                by_day = catalog.contributors(series, month)
+                for day in days:
+                    sources.update(tuple(pair) for pair in by_day.get(day, ()))
+    return tuple(sorted(sources))
+
+
 def execute_plan(plan, settings, output_dir=None):
     """Materialize a refined plan while the caller holds a store snapshot."""
     query_id = _query_id(plan.query)
@@ -407,6 +437,7 @@ def execute_plan(plan, settings, output_dir=None):
             group_id, data, path, _source_info(group, records),
             data[plan.query.variable].attrs.get("units"), group.grid_id, group.grid_window,
             coverage.hit_set, coverage.miss_set, coverage.warnings,
+            _contributors(group, coverage.layout, settings),
         ))
     return QueryResult(query_id, plan.query.function, tuple(results),
                        plan.coverage.unmatched_miss_set, plan.coverage.warnings)

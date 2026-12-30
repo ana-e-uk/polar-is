@@ -173,9 +173,7 @@ def open_block(root, row):
 class TilePlanner:
     """Resolve cells lazily using the time runs and optional acquisition masks."""
 
-    def __init__(self, query, group, settings, grid):
-        from storage.query_data.query_data import _read_jsonl
-
+    def __init__(self, query, group, settings, grid, flags):
         self.q = query
         self.grid = grid
         self.rows = group.blocks
@@ -183,15 +181,11 @@ class TilePlanner:
         self.target = RESOLUTIONS.get(query.time_unit, self.native)
         self.factor = query.coarseness_factor
         self.root = settings.products_dir.parent
-        support = _read_jsonl(self.root / "support" / "series.jsonl")
         self.shared_extrema = {
-            (r["series_id"], r["month"]) for r in support
+            (r["series_id"], r["month"]) for r in flags
             if r.get("shared_extrema") or r.get("combined")
         }
-        ids = {r.get("series_id") for r in self.rows}
-        self.phase = pd.Timedelta(seconds=next(
-            (r["phase_seconds"] for r in support if r["series_id"] in ids), 0
-        ))
+        self.phase = pd.Timedelta(seconds=self.rows[0].get("phase_seconds", 0))
         self.anchor = pd.Timestamp("1970-01-01") + self.phase
         self.levels = defaultdict(list)
         self.by_month = defaultdict(list)
@@ -514,12 +508,12 @@ class TilePlanner:
                       self.anchor)
 
 
-def refine_group(q, group, settings, approximate):
+def refine_group(q, group, settings, approximate, flags):
     """Expose exact source-index gaps separately from scientific missing values."""
     grid = group.blocks[0].get("grid")
     if grid is None:
         grid = _load_grid(settings.grids_dir / f"{group.grid_id}.nc")
-    layout = TilePlanner(q, group, settings, grid).build(approximate)
+    layout = TilePlanner(q, group, settings, grid, flags).build(approximate)
     hits, misses = set(), set()
     times = [(t, t.to_pydatetime()) for t in layout.times]
     for y, x in layout.positions:

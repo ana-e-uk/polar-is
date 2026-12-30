@@ -5,9 +5,6 @@ from __future__ import annotations
 from functools import lru_cache
 import hashlib
 import json
-import os
-from pathlib import Path
-import tempfile
 
 import numpy as np
 from pyproj import CRS, Transformer
@@ -15,6 +12,7 @@ import xarray as xr
 
 from polaris.config import get_settings
 from storage.catalog import GridCatalogRecord
+from storage.catalog_store import open_catalog
 
 
 _EARTH_RADIUS_METRES = 6_371_008.8
@@ -322,39 +320,12 @@ def canonical_grid_id(grid: xr.Dataset) -> str:
     return digest.hexdigest()
 
 
-def _append_grid_record(path: Path, record: GridCatalogRecord) -> None:
-    existing = []
-    if path.exists():
-        existing = [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    if any(item.get("grid_id") == record.grid_id for item in existing):
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".partial",
-    )
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    try:
-        with temporary.open("w", encoding="utf-8") as file:
-            for item in [*existing, record.to_dict()]:
-                json.dump(item, file, sort_keys=True)
-                file.write("\n")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def ensure_grid_catalog(
     data: xr.Dataset,
     grid_type: str | None = None,
     *,
     settings=None,
+    catalog=None,
 ) -> GridCatalogRecord:
     """Write or reuse one canonical grid asset and its catalog record."""
     settings = settings or get_settings()
@@ -377,7 +348,11 @@ def ensure_grid_catalog(
         shape_x=int(grid.sizes["x"]),
         relative_path=relative_path,
     )
-    _append_grid_record(settings.grids_catalog, record)
+    if catalog is None:
+        with open_catalog(settings, write=True) as db:
+            db.save_grid(record)
+    else:
+        catalog.save_grid(record)
     return record
 
 

@@ -11,6 +11,7 @@ import xarray as xr
 from test_ingest_data import _settings, _write_jsonl
 
 from polaris.config import get_settings
+from tests.catalog_fixtures import read_datasets, read_grids, read_products
 from storage.grid_topology import era5_template
 from storage.hierarchy import default_levels
 from storage.ingest_data.estimate import estimate_ingestion
@@ -20,7 +21,7 @@ from storage.ingest_data.get_remote_data.get_remote_data import (
     retrieve_requests,
 )
 from storage.ingest_data.ingest_data import ingest_data, prep_storage
-from storage.ingest_data.product_partitions import _read_jsonl
+from storage.ingest_data.downloaded_manifest import _read_jsonl
 
 
 def remote(**updates):
@@ -138,7 +139,7 @@ def test_remote_first_ingestion_and_idempotent_retry_after_interruption(tmp_path
     assert result["input_records"] == 2
     assert len(client.calls) == 3
     assert _read_jsonl(settings.downloaded_data_) == [unrelated]
-    index = _read_jsonl(settings.product_index)
+    index = read_products(settings)
     assert len(index) == 2
     assert len({row["grid_id"] for row in index}) == 1
     assert all(r["grid_y_start"] == 440 and r["grid_x_start"] == 40 for r in index)
@@ -219,8 +220,8 @@ def test_carra_grib_analysis_handoff(tmp_path, monkeypatch):
     path = tmp_path / "carra.json"
     path.write_text(json.dumps(request))
     assert ingest_data(settings=settings, data_to_manage=path)["new_partitions"] == 1
-    assert _read_jsonl(settings.grids_catalog)[0]["grid_type"] == "projected"
-    assert _read_jsonl(settings.product_index)[0]["variable"] == "temperature"
+    assert read_grids(settings)[0]["grid_type"] == "projected"
+    assert read_products(settings)[0]["variable"] == "temperature"
     assert _read_jsonl(settings.products_dir.parent / "transfers.jsonl")[0]["bytes"] == len(payload)
 
 
@@ -258,8 +259,8 @@ def test_shifted_era5_download_extends_policy_and_preserves_daily_totals(tmp_pat
         ]))
         ingest_data(settings=settings, data_to_manage=request)
     assert client.retrieve.call_count == 2
-    rows = _read_jsonl(settings.product_index)
-    assert _read_jsonl(settings.datasets_catalog)[0]["variables"]["total_precipitation"][
+    rows = read_products(settings)
+    assert read_datasets(settings)[0]["variables"]["total_precipitation"][
         "levels"
     ] == [day, dict(hour, time="source")]
     assert {(r["grid_x_start"], r["grid_x_stop"], r["temporal_resolution"]) for r in rows} == {

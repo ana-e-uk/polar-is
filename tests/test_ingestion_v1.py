@@ -10,15 +10,15 @@ import xarray as xr
 from test_ingest_data import _settings, _write_jsonl
 
 from polaris.config import get_settings
+from tests.catalog_fixtures import read_datasets, read_products, read_support
 from storage.hierarchy import default_levels, product_policy, spatial_coverage_percent, values_from_statistics
 from storage.ingest_data.combine_data import combine_data
-from storage.ingest_data.incremental import support_index
 from storage.ingest_data.ingest_data import (
     ingest_data,
     resume_aggregation,
     validate_existing_store,
 )
-from storage.ingest_data.product_partitions import _read_jsonl
+from storage.ingest_data.downloaded_manifest import _read_jsonl
 
 
 def settings_for(directory):
@@ -111,11 +111,11 @@ def assert_same_store(left, right):
             assert a[key][field] == b[key][field]
         xr.testing.assert_allclose(read_product(left, a[key]), read_product(right, b[key]))
     for settings in (left, right):
-        assert len(_read_jsonl(settings.product_index)) == len(a)
+        assert len(read_products(settings)) == len(a)
     states = []
     for settings in (left, right):
         states.append(
-            {row["relative_path"]: row for row in _read_jsonl(support_index(settings))}
+            {row["relative_path"]: row for row in read_support(settings)}
         )
     assert states[0].keys() == states[1].keys()
     for key, row in states[0].items():
@@ -151,7 +151,7 @@ def test_default_retention_applies_per_year_across_batches(tmp_path, monkeypatch
     monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2024)
     dates = pd.date_range("2023-12-31", periods=48, freq="h")
     batch(s, tmp_path / "both", dates, 1, default_levels())
-    saved = _read_jsonl(s.datasets_catalog)[0]["variables"]["temp"]["levels"]
+    saved = read_datasets(s)[0]["variables"]["temp"]["levels"]
     assert [r["years"] for r in saved if "years" in r] == [["current"]]
     monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
     batch(s, tmp_path / "recent", pd.date_range("2026-12-31", periods=48, freq="h"),
@@ -173,7 +173,7 @@ def test_default_retention_applies_per_year_across_batches(tmp_path, monkeypatch
     native = [r for r in products(s).values() if r["temporal_resolution"] == "Source"
               and r["coarseness_factor"] == 1]
     assert {r["time_start"][:4] for r in native} == {"2023", "2024", "2026"}
-    saved = _read_jsonl(s.datasets_catalog)[0]["variables"]["temp"]["levels"]
+    saved = read_datasets(s)[0]["variables"]["temp"]["levels"]
     assert [r for r in saved if r["time"] == r["space"] == "source"] == levels((1, "source"))
 
 
@@ -225,7 +225,7 @@ def test_fresh_store_incremental_matches_one_shot_with_missing_and_padded_cells(
     assert product.polaris_max[0, 0, 0] == np.nanmax(first)
     assert day["size_bytes"] > 0 and day["aggregation_version"] == day["schema_version"] == 1
     assert len(day["revision"]) > 0 and not day["stale"]
-    saved = _read_jsonl(inc.datasets_catalog)[0]["variables"][day["variable"]]
+    saved = read_datasets(inc)[0]["variables"][day["variable"]]
     assert saved["aggregation"] == day["aggregation"] and len(saved["levels"]) == 4
 
 
@@ -235,7 +235,7 @@ def test_incomplete_day_gap_fill_and_finer_replay_preserve_daily_estimate(tmp_pa
     policy = levels((1, "day"))
     result = batch(settings, tmp_path / "partial", dates.delete(3), 2, policy, cadence="3H")
     assert result["partitions"] == 0
-    state = _read_jsonl(support_index(settings))[0]
+    state = read_support(settings)[0]
     assert len(state["time_ranges"]) == 2 and state["phase_seconds"] == 5400
     batch(settings, tmp_path / "fill", dates[3:4], 2, policy, cadence="3H")
     before = products(settings)
@@ -275,10 +275,10 @@ def test_batch_failure_does_not_publish_earlier_products(tmp_path):
         with pytest.raises(RuntimeError, match="interrupted"):
             batch(settings, tmp_path / "later", before + pd.Timedelta(days=1), 3, policy)
     assert products(settings) == snapshot
-    assert len(_read_jsonl(support_index(settings))[0]["observations"]) == 24
+    assert len(read_support(settings)[0]["observations"]) == 24
     assert read_product(settings, next(iter(snapshot.values()))).sizes["timestamp"] in (1, 24)
     assert resume_aggregation(settings=settings)["partitions"] == 2
-    assert len(_read_jsonl(support_index(settings))[0]["observations"]) == 48
+    assert len(read_support(settings)[0]["observations"]) == 48
     assert {
         read_product(settings, r).sizes["timestamp"] for r in products(settings).values()
     } == {2, 48}
@@ -342,7 +342,7 @@ def test_compatible_variables_share_variant_and_distinct_heights_do_not_combine(
     dates = pd.date_range("2020-01-01", periods=24, freq="h")
     for variable in ("v", "p"):
         batch(settings, tmp_path / variable, dates, 2, levels((1, "day")), variable=variable)
-    catalog = _read_jsonl(settings.datasets_catalog)
+    catalog = read_datasets(settings)
     assert len(catalog) == 1 and set(catalog[0]["variables"]) == {"temp", "rain"}
     batch(
         settings,
@@ -460,29 +460,34 @@ def test_one_batch_multiple_records_and_later_queue_reuses_saved_policy(tmp_path
 def test_failed_index_publish_restores_replaced_files(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from storage.ingest_data.publication import staged_store
+    from storage.catalog_store import open_catalog
+    from storage.ingest_data.publication import staged_store, store_path
 
     settings = settings_for(tmp_path)
-    path = settings.products_dir / "file.nc"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"old")
-    settings.product_index.write_bytes(b"previous index")
+    batch(settings, tmp_path / "a", pd.date_range("2020-01-01", periods=2, freq="h"),
+          2, levels((1, "source")))
+    row, = read_products(settings)
+    path = settings.products_dir.parent / row["relative_path"]
+    original = path.read_bytes()
+    old_index = settings.catalog_db.read_bytes()
     replace = Path.replace
 
     def fail_index_publish(source, target):
-        if target == settings.product_index:
+        if target == settings.catalog_db:
             raise OSError("index error")
         return replace(source, target)
 
     with pytest.raises(OSError, match="index error"):
         with staged_store(settings) as stage:
-            for target in (stage.products_dir / "file.nc", stage.product_index):
-                temp = target.with_suffix(".tmp")
-                temp.write_bytes(b"new")
-                temp.replace(target)
+            target = store_path(stage, row["relative_path"])
+            temp = target.with_suffix(".tmp")
+            temp.write_bytes(b"new")
+            temp.replace(target)
+            with open_catalog(stage, write=True) as catalog:
+                catalog.save_product(dict(row, size_bytes=3))
             monkeypatch.setattr(Path, "replace", fail_index_publish)
-    assert path.read_bytes() == b"old"
-    assert settings.product_index.read_bytes() == b"previous index"
+    assert path.read_bytes() == original
+    assert settings.catalog_db.read_bytes() == old_index
 
 
 def test_mixed_units_rejected_before_concatenation_or_consumption(tmp_path):
@@ -546,9 +551,9 @@ def test_replay_adds_hour_without_double_counting_or_claiming_undownloaded_hours
     assert set(rows) == {"Source", "Day"}
     assert read_product(settings, rows["Source"]).sizes["timestamp"] == 12
     assert read_product(settings, rows["Day"]).polaris_sum[:, 0, 0].values.tolist() == [48, 48]
-    policy = _read_jsonl(settings.datasets_catalog)[0]["variables"]["rain"]
+    policy = read_datasets(settings)[0]["variables"]["rain"]
     assert policy["levels"] == daily + levels((1, "source"))
-    assert _read_jsonl(support_index(settings))[0]["levels"] == daily + levels((1, "source"))
+    assert read_support(settings)[0]["levels"] == daily + levels((1, "source"))
     batch(settings, tmp_path / "rest", dates[10:], 2, daily, variable="p")
     assert batch(settings, tmp_path / "again", dates, 2, daily, variable="p")["new_partitions"] == 0
     assert read_product(settings, rows["Source"]).sizes["timestamp"] == 48
@@ -575,7 +580,7 @@ def test_combination_checks_acquired_timestamps_before_scientific_validity(tmp_p
     settings.combined_dataset["minimum_daily_coverage"] = 1
     assert batch(settings, tmp_path / "retry", dates[:1], 2, policy)["partitions"] == 0
     assert not products(settings)
-    assert all(not r.get("combined") for r in _read_jsonl(support_index(settings)))
+    assert all(not r.get("combined") for r in read_support(settings))
     settings.combined_dataset["minimum_daily_coverage"] = 0.75
     assert len(combine_data(settings=settings)) == 1
 

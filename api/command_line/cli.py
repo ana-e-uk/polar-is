@@ -215,6 +215,8 @@ class PolarIsCLI(cmd.Cmd):
             print("The query completed but returned no matching result groups.")
             return
         url_field = "png_url" if output_kind == "png" else "data_url"
+        details = {g["group_id"]: g for g in completed.get("result", {}).get("groups", [])}
+        printed = set()
         for group in groups:
             group_id = str(group["group_id"])
             destination = self.output_directory / (
@@ -222,6 +224,15 @@ class PolarIsCLI(cmd.Cmd):
             )
             path = self.client.download(group[url_field], destination)
             print(f"Saved {path}")
+            info = details.get(group_id, {})
+            note = info.get("citation_note")
+            if note and note not in printed:
+                print(note)
+                printed.add(note)
+            for citation in info.get("citations", ()):
+                if citation not in printed:
+                    print(f"Data citation — {citation}")
+                    printed.add(citation)
 
     def do_plot(self, arg: str) -> None:
         """Generate PNG plot(s): plot NAME FUNCTION [PREDICATE VALUE]"""

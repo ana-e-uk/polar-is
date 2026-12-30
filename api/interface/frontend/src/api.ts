@@ -28,11 +28,7 @@ export async function fetchServiceStatus(): Promise<ServiceStatus> {
   return responseJson<ServiceStatus>(await fetch("/api/v1/status"));
 }
 
-export async function runQuery(
-  form: QueryForm,
-  onProgress?: (message: string) => void,
-): Promise<{ result: QueryResult; downloaded: boolean }> {
-  let downloaded = false;
+async function submit<T>(route: string, form: QueryForm, local_only: boolean): Promise<T> {
   const isFilter = form.function === "find-time" || form.function === "find-area";
   const payload = {
     ...form,
@@ -41,18 +37,54 @@ export async function runQuery(
     predicate: isFilter ? form.predicate : null,
     filter_value: isFilter && form.filter_value !== "" ? Number(form.filter_value) : null,
   };
-  const created = await responseJson<QueryJob>(
-    await fetch("/api/v1/jobs", {
+  return responseJson<T>(
+    await fetch("/api/v1/" + route, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Polaris-Client": "interface",
       },
-      body: JSON.stringify({ query: payload, outputs: ["plot-json", "netcdf"] }),
+      body: JSON.stringify({ query: payload, outputs: ["plot-json", "netcdf"], local_only }),
     }),
   );
+}
+
+type Match = Pick<QueryForm, "repository" | "dataset" | "additional_parameters">;
+
+export async function runQuery(form: QueryForm, onProgress: (message: string) => void) {
+  if (form.dataset) return runJob(form, onProgress, false);
+
+  // Keep each dataset's native grid, coverage checks, queue limits and download URL.
+  const matches = await submit<Match[]>("matches", form, true);
+  const results: QueryResult[] = [];
+  const warnings: string[] = [];
+  for (const [i, match] of matches.entries()) {
+    const report = (message: string) => onProgress(`Dataset ${i + 1} of ${matches.length}. ${message}`);
+    try {
+      const { result } = await runJob({ ...form, ...match }, report, true);
+      results.push(result);
+      if (result.groups.length) {
+        warnings.push(...result.warnings.map((warning) => `${match.dataset} — ${warning}`));
+      }
+    } catch (error) {
+      warnings.push(`${match.dataset} — ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (!results.length && warnings.length) throw new Error(warnings.join(" "));
+  const result: QueryResult = {
+    query_id: results.map((r) => r.query_id).join("-"),
+    function: form.function,
+    warnings,
+    unmatched_miss_count: results.reduce((sum, r) => sum + r.unmatched_miss_count, 0),
+    groups: results.flatMap((r) => r.groups),
+  };
+  return { result, downloaded: false };
+}
+
+async function runJob(form: QueryForm, onProgress: (message: string) => void, localOnly: boolean) {
+  let downloaded = false;
+  const created = await submit<QueryJob>("jobs", form, localOnly);
   const report = (job: QueryJob) => {
-    if (!onProgress) return;
     if (job.status === "queued") {
       const count = job.jobs_ahead ?? 0;
       onProgress(count > 0
@@ -74,9 +106,9 @@ export async function runQuery(
         "Estimated storage " + p.storage_bytes.toLocaleString() + " bytes",
         ...p.review,
       ].join("\n");
-      const accept = !p.unavailable_reason && p.records.length > 0 && window.confirm(details);
+      const accept = !localOnly && !p.unavailable_reason && p.records.length > 0 && window.confirm(details);
       downloaded = accept;
-      const estimate = !accept && window.confirm(
+      const estimate = !localOnly && !accept && window.confirm(
         (p.unavailable_reason ?? "Download declined.") + "\nUse labelled coarse estimates where available? Cancel for available results only."
       );
       await responseJson<QueryJob>(await fetch(created.status_url + "/decision", {

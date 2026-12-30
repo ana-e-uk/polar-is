@@ -5,17 +5,27 @@ from fractions import Fraction
 from pathlib import Path
 import shutil
 
+from storage.catalog_store import open_catalog
+
 
 def storage_bytes(settings):
-    """Include products, continuation state, catalogs, indexes and regridding assets."""
+    """Combine transactional data totals with the small set of shared assets."""
     root = settings.products_dir.parent
-    paths = [settings.products_dir, settings.catalogs_dir, root / "support",
-             settings.bucket_lookup_dir, settings.product_index]
+    paths = [settings.catalogs_dir, settings.bucket_lookup_dir, settings.catalog_db]
+    if not settings.grids_dir.is_relative_to(settings.catalogs_dir):
+        paths.append(settings.grids_dir)
+    managed = 0
+    if settings.catalog_db.is_file():
+        with open_catalog(settings) as catalog:
+            managed = catalog.managed_file_bytes()
+    else:
+        # Account for files in an uninitialized store without creating a catalog.
+        paths.extend([settings.products_dir, root / "support"])
     if settings.combined_dataset.get("cache_dir"):
         paths.append(Path(settings.combined_dataset["cache_dir"]))
     files = {p for base in paths for p in (base.rglob("*") if base.is_dir() else [base])
              if p.is_file()}
-    return sum(path.stat().st_size for path in files)
+    return managed + sum(path.stat().st_size for path in files)
 
 
 @dataclass(frozen=True)

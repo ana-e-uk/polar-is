@@ -9,7 +9,8 @@ import xarray as xr
 
 from storage import hierarchy
 from storage.bucket_lookup import ensure_bucket_lookup
-from storage.catalog import stable_128_bit_id
+from storage.catalog import canonical_parameters, stable_128_bit_id
+from storage.catalog_store import open_catalog
 from storage.grid_topology import (
     CARRA_DOMAINS,
     add_rectilinear_bounds,
@@ -29,19 +30,14 @@ from storage.hierarchy import (
     spatial_statistics,
     time_ranges,
 )
-from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
 from storage.ingest_data.product_partitions import (
-    _read_jsonl,
     dataset_variant_identity,
     register_variable,
     write_netcdf,
     write_product_partitions,
 )
+from storage.ingest_data.publication import store_path
 from storage.ingest_data.windows import Window, bucket_parts
-
-
-def support_index(settings):
-    return settings.products_dir.parent / "support" / "series.jsonl"
 
 
 def resolve_grid(native, record):
@@ -77,10 +73,10 @@ def resolve_grid(native, record):
     return template, grid
 
 
-def grid_window(native, record, settings):
+def grid_window(native, record, settings, catalog=None):
     """Register the full grid and locate the crop without rounding its boundaries."""
     template, grid = resolve_grid(native, record)
-    asset = ensure_grid_catalog(template, record.get("grid_type"), settings=settings)
+    asset = ensure_grid_catalog(template, record.get("grid_type"), settings=settings, catalog=catalog)
     ensure_bucket_lookup(asset, grid, settings=settings)
     record.update(
         grid_id=asset.grid_id,
@@ -128,46 +124,43 @@ def combination_parameters(record):
     """Keep physical selectors while allowing domains of one variable to overlap."""
     return {
         k: v
-        for k, v in record.get("additional_parameters", {}).items()
+        for k, v in canonical_parameters(record.get("additional_parameters", {})).items()
         if k not in ("region", "domain")
     }
 
 
-def invalidate_combined(info, days, support, settings):
+def invalidate_combined(info, days, catalog):
     """Mark dependent products without running a combination or importing xESMF."""
     if info["temporal_resolution"] not in DAILY_SAMPLES:
         return
+    parameters = combination_parameters(info)
+    catalog.queue_combination(info, parameters, days)
     # Invalidate stored dependencies even if combination is currently disabled
     # or its configuration was removed.
+    support = catalog.support(variable=info["variable"], combined=True,
+                              first=min(days)[:7], last=max(days)[:7])
     derived = set()
     for row in support:
-        if (not row.get("combined") or row["variable"] != info["variable"]
-                or row["additional_parameters"] != combination_parameters(info)):
+        if row["additional_parameters"] != parameters:
             continue
         derived.add(row["series_id"])
-        # A retained day can exist before its first monthly or yearly product.
-        # Keep the label for replacement or withdrawal, but invalidate its signature.
+        changed = False
         for stamp in row["observations"]:
-            if stamp[:10] in days:
+            if stamp[:10] in days and row["observations"][stamp]:
                 row["observations"][stamp] = None
-    if not derived:
-        return
-    rows = _read_jsonl(settings.product_index)
-    dirty = False
-    for row in rows:
-        if row["series_id"] not in derived:
-            continue
-        n = {"Day": 10, "Month": 7, "Year": 4}[row["temporal_resolution"]]
-        if any(a[:n] <= day[:n] <= b[:n] for day in days for a, b in row["time_ranges"]):
-            row["stale"] = True
-            dirty = True
-    if dirty:
-        _write_jsonl_atomically(settings.product_index, rows)
+                changed = True
+        if changed:
+            catalog.save_support(row)
+    for series in derived:
+        for row in catalog.products(series=series, start=min(days), stop=max(days) + "T23:59:59"):
+            n = {"Day": 10, "Month": 7, "Year": 4}[row["temporal_resolution"]]
+            if any(a[:n] <= day[:n] <= b[:n] for day in days for a, b in row["time_ranges"]):
+                catalog.mark_stale(row["partition_id"])
 
 
 def _save_month(stats, row, settings):
     """Save monthly support and index its acquired labels separately from valid values."""
-    path = settings.products_dir.parent / row["relative_path"]
+    path = store_path(settings, row["relative_path"], required=False)
     stats.timestamp.encoding.clear()
     write_netcdf(stats, path)
     if "pending_time" in stats:
@@ -200,7 +193,7 @@ def _mask_incomplete(stats):
     return stats
 
 
-def publish(stats, area, record, level, settings):
+def publish(stats, area, record, level, settings, catalog):
     """Reduce each aligned tile directly from its native cells before writing."""
     if record.get("combined"):
         tiles = bucket_parts(record, record["shape"], settings)
@@ -214,11 +207,11 @@ def publish(stats, area, record, level, settings):
             stats.isel(y=y, x=x), area.isel(y=y, x=x), record["aggregation"],
             level.coarseness_factor,
         )
-        written.extend(write_product_partitions(product, tile.apply(record), level, settings))
+        written.extend(write_product_partitions(product, tile.apply(record), level, settings, catalog))
     return written
 
 
-def publish_calendar(record, rows, months, area, settings, fresh=None):
+def publish_calendar(record, rows, months, area, settings, catalog, fresh=None):
     """Build calendar candidates from complete time sequences on each source cell."""
     native = record["temporal_resolution"]
     base = "1D" if native in DAILY_SAMPLES else native
@@ -237,7 +230,7 @@ def publish_calendar(record, rows, months, area, settings, fresh=None):
                         period
                     ):
                         continue
-                    path = settings.products_dir.parent / row["relative_path"]
+                    path = store_path(settings, row["relative_path"])
                     data = stack.enter_context(xr.open_dataset(path, chunks={}))
                     days = _complete_days(row, data)
                     if fresh and row["month"] in fresh:
@@ -258,7 +251,7 @@ def publish_calendar(record, rows, months, area, settings, fresh=None):
                     )
                 stats = _mask_incomplete(stats)
                 for level in targets:
-                    written.extend(publish(stats, area, record, level, settings))
+                    written.extend(publish(stats, area, record, level, settings, catalog))
     return written
 
 
@@ -281,26 +274,21 @@ def _overlay(pieces, shape):
     )
 
 
-def _with_retained_cells(chunk, info, settings):
+def _with_retained_cells(chunk, info, settings, catalog):
     """Include earlier native positions when creating a missing spatial estimate."""
     if chunk.present.values.all():
         return chunk
     stamps = chunk.get_index("timestamp")
     result = chunk.copy(deep=True)
-    for row in _read_jsonl(settings.product_index):
-        if (
-            row["series_id"] != info["series_id"]
-            or row["coarseness_factor"] != 1
-            or row["temporal_resolution"] != "Source"
-            or row["time_start"][:7] != stamps[0].strftime("%Y-%m")
-        ):
-            continue
+    for row in catalog.products(series=info["series_id"], level=("Source", 1),
+                                start=stamps[0].isoformat(),
+                                stop=(stamps[-1] + pd.Timedelta(seconds=1)).isoformat()):
         y, x = (
             slice(row[f"grid_{d}_start"] - info[f"grid_{d}_start"],
                   row[f"grid_{d}_stop"] - info[f"grid_{d}_start"])
             for d in ("y", "x")
         )
-        with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as old:
+        with xr.open_dataset(store_path(settings, row["relative_path"])) as old:
             common = stamps.intersection(old.get_index("timestamp"))
             if common.empty:
                 continue
@@ -316,7 +304,7 @@ def _with_retained_cells(chunk, info, settings):
     return result
 
 
-def _publish_native_levels(chunk, info, levels, area, settings, current_year):
+def _publish_native_levels(chunk, info, levels, area, settings, catalog, current_year):
     """Keep requested native labels and their exact spatial acquisition mask."""
     written = []
     stats = None
@@ -329,12 +317,12 @@ def _publish_native_levels(chunk, info, levels, area, settings, current_year):
             restricted = bool(level.years) and year not in level.resolved_years(current_year)
             data = chunk.value.to_dataset(name=info["variable"])
             data["polaris_covered_count"] = chunk.present.astype("uint8")
-            written.extend(write_product_partitions(data, info, level, settings, existing_only=restricted))
+            written.extend(write_product_partitions(data, info, level, settings, catalog, existing_only=restricted))
         else:
             if stats is None:
-                source = _with_retained_cells(chunk, info, settings)
+                source = _with_retained_cells(chunk, info, settings, catalog)
                 stats = samples(source.value, source.present)
-            written.extend(publish(stats, area, info, level, settings))
+            written.extend(publish(stats, area, info, level, settings, catalog))
     return written
 
 
@@ -347,10 +335,10 @@ def _complete_intervals(chunk, cadence, target):
     return _mask_incomplete(stats.assign(polaris_covered_count=complete.astype("uint8")))
 
 
-def _publish_hours(chunk, row, targets, area, settings):
+def _publish_hours(chunk, row, targets, area, settings, catalog):
     """Finish subhourly rollups using pending samples before daily support discards them."""
     if row.get("pending_ranges"):
-        with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as old:
+        with xr.open_dataset(store_path(settings, row["relative_path"])) as old:
             prior = old.pending_value.rename(pending_time="timestamp")
             mask = old.pending_present.rename(pending_time="timestamp")
             stamps = prior.get_index("timestamp").union(chunk.get_index("timestamp"))
@@ -359,7 +347,7 @@ def _publish_hours(chunk, row, targets, area, settings):
             chunk["present"] = chunk.present | mask.reindex(timestamp=stamps, fill_value=False)
             chunk.load()
     stats = _complete_intervals(chunk, row["temporal_resolution"], "1H")
-    return [part for level in targets for part in publish(stats, area, row, level, settings)]
+    return [part for level in targets for part in publish(stats, area, row, level, settings, catalog)]
 
 
 def _daily_stats(values, present):
@@ -427,8 +415,8 @@ def _support_dataset(fields, dates, unfinished):
 
 
 def _update_support(chunk, row, settings):
-    """Complete interrupted days, preserving finished days on finer replays."""
-    path = settings.products_dir.parent / row["relative_path"]
+    """Return revised days, an empty set for pending-only changes, or None for a replay."""
+    path = store_path(settings, row["relative_path"], required="revision" in row)
     required = DAILY_SAMPLES.get(row["temporal_resolution"], 1)
     old = xr.load_dataset(path) if path.exists() else xr.Dataset()
     stamps = chunk.get_index("timestamp")
@@ -458,7 +446,7 @@ def _update_support(chunk, row, settings):
             unfinished.append((labels[keep], pending, present[keep]))
     result = _support_dataset(fields, dates, unfinished)
     if not changed and result.equals(old):
-        return set()
+        return None
     row["observations"] = sorted(set(row["observations"]).union(t.isoformat() for t in stamps))
     revisions = row["day_revisions"]
     for day in changed:
@@ -467,7 +455,7 @@ def _update_support(chunk, row, settings):
     return changed
 
 
-def _source_tiles(record, native, settings):
+def _source_tiles(record, native, settings, catalog):
     """Map an arbitrary crop to stable series anchored on the original source grid."""
     cadence = normalize_temporal_resolution(record["temporal_resolution"])
     variable = record["variable"]
@@ -483,8 +471,8 @@ def _source_tiles(record, native, settings):
     for key in ("grid_y_start", "grid_x_start", "grid_template", "grid_type"):
         if key in record:
             info[key] = record[key]
-    area = grid_window(native, info, settings)
-    info["levels"] = register_variable(info, settings)
+    area = grid_window(native, info, settings, catalog)
+    info["levels"] = register_variable(info, settings, catalog)
     info.pop("grid_template", None)
     crop = Window.of(info)
     for window, overlap in bucket_parts(info, area.shape, settings):
@@ -498,12 +486,11 @@ def _source_tiles(record, native, settings):
 def ingest_batch(records, settings):
     """Collect all intersecting shards before publishing each tile and month once."""
     current_year = hierarchy.current_utc_year()
-    rows = _read_jsonl(support_index(settings))
     tiles = {}
-    with ExitStack() as stack:
+    with open_catalog(settings, write=True) as catalog, ExitStack() as stack:
         for record in records:
             data = stack.enter_context(xr.open_dataset(record["file_path"], cache=False))
-            for info, area, slices, values in _source_tiles(record, data, settings):
+            for info, area, slices, values in _source_tiles(record, data, settings, catalog):
                 _, _, months = tiles.setdefault(
                     info["series_id"], (info, area, defaultdict(list))
                 )
@@ -511,31 +498,49 @@ def ingest_batch(records, settings):
                 for month in labels.unique():
                     months[month].append((slices, values.isel(timestamp=labels == month)))
         written = []
+        fields = {}
         for info, area, months in tiles.values():
-            written.extend(_ingest_tile(info, area, months, rows, settings, current_year))
-    if tiles:
-        rows.sort(key=lambda r: (r["series_id"], r["month"]))
-        _write_jsonl_atomically(support_index(settings), rows)
+            variant = dataset_variant_identity(info)[0]
+            key = variant, info["variable"]
+            if key not in fields:
+                info["levels"] = catalog.policy(*key)["levels"]
+                fields[key] = info, set()
+            field, days = fields[key]
+            info["levels"] = field["levels"]
+            parts, changed = _ingest_tile(info, area, months, variant, settings, catalog, current_year)
+            written.extend(parts)
+            days.update(changed)
+        # One daily combination spans all tiles of the contributing field.
+        for field, days in fields.values():
+            if days:
+                invalidate_combined(field, days, catalog)
     return written
 
 
-def _ingest_tile(info, area, months, rows, settings, current_year):
+def _ingest_tile(info, area, months, variant, settings, catalog, current_year):
     """Update native peers and derive missing calendar cells only for affected periods."""
     series = info["series_id"]
     levels = product_policy(info, info["temporal_resolution"], settings)
     hourly = [level for level in levels if level.time_unit == "Hour"]
     written = []
     changed = set()
-    rebuild = set()
+    applied = catalog.applied_levels(series)
+    # Backfill newly requested calendar levels. Otherwise only the affected
+    # months (or their full years for calendar products) can contribute.
+    backfill = applied is not None and any(
+        level.time_unit in ("Day", "Month", "Year") and level.to_dict() not in applied
+        for level in levels
+    )
+    first, last = min(months), max(months)
+    if any(level.time_unit in ("Month", "Year") for level in levels):
+        first, last = first[:4] + "-01", last[:4] + "-12"
+    rows = catalog.support(series=series, first=None if backfill else first,
+                           last=None if backfill else last)
+    if applied != info["levels"]:
+        catalog.save_series(variant, info)
+    indexed = {r["month"]: r for r in rows}
+    rebuild = set(indexed) if backfill else set()
     fresh = {}
-    indexed = {r["month"]: r for r in rows if r["series_id"] == series}
-    for row in indexed.values():
-        if any(
-            level.time_unit in ("Day", "Month", "Year") and level.to_dict() not in row["levels"]
-            for level in levels
-        ):
-            rebuild.add(row["month"])
-        row["levels"] = info["levels"]
     for month, pieces in sorted(months.items()):
         row = indexed.get(month)
         if row is None:
@@ -550,24 +555,24 @@ def _ingest_tile(info, area, months, rows, settings, current_year):
             rows.append(row)
         chunk = _overlay(pieces, info["shape"])
         prior_days = set(row["day_revisions"])
-        native_writes = _publish_native_levels(chunk, info, levels, area, settings, current_year)
-        written.extend(native_writes)
+        peers = _publish_native_levels(chunk, info, levels, area, settings, catalog, current_year)
         if hourly:
-            written.extend(_publish_hours(chunk, row, hourly, area, settings))
+            peers.extend(_publish_hours(chunk, row, hourly, area, settings, catalog))
+        written.extend(peers)
         updated = _update_support(chunk, row, settings)
-        changed.update(updated)
+        if updated is None and not peers:
+            continue
+        changed.update(updated or ())
         # Independent levels remain usable. Only cross-level predicate pruning
         # needs evidence that the parent extrema still bound the finer values.
-        if native_writes or updated:
-            incoming = {t.strftime("%Y-%m-%d") for t in chunk.get_index("timestamp")}
-            if prior_days & incoming:
-                row["shared_extrema"] = False
-                required = DAILY_SAMPLES.get(info["temporal_resolution"], 1)
-                if required > 1 and updated and any(level.coarseness_factor > 1 for level in levels):
-                    fresh[month] = _complete_intervals(chunk, info["temporal_resolution"], "1D")
+        incoming = {t.strftime("%Y-%m-%d") for t in chunk.get_index("timestamp")}
+        if prior_days & incoming:
+            row["shared_extrema"] = False
+            required = DAILY_SAMPLES.get(info["temporal_resolution"], 1)
+            if required > 1 and updated and any(level.coarseness_factor > 1 for level in levels):
+                fresh[month] = _complete_intervals(chunk, info["temporal_resolution"], "1D")
+        catalog.save_support(row)
     rebuild.update(day[:7] for day in changed)
     if rebuild:
-        written.extend(publish_calendar(info, rows, rebuild, area, settings, fresh))
-    if changed:
-        invalidate_combined(info, changed, rows, settings)
-    return written
+        written.extend(publish_calendar(info, rows, rebuild, area, settings, catalog, fresh))
+    return written, changed

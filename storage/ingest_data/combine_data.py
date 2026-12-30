@@ -28,20 +28,19 @@ from storage.grid_topology import (
     ensure_grid_catalog,
     era5_template,
 )
-from storage.hierarchy import DAILY_SAMPLES, product_policy, samples
-from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
+from storage.hierarchy import DAILY_SAMPLES, next_time_label, product_policy, samples
+from storage.catalog_store import open_catalog
 from storage.ingest_data.incremental import (
     _save_month,
     combination_parameters,
     publish_calendar,
     source_identity,
-    support_index,
 )
 from storage.ingest_data.product_partitions import (
-    _read_jsonl,
+    dataset_variant_identity,
     register_variable,
 )
-from storage.ingest_data.publication import staged_store
+from storage.ingest_data.publication import staged_store, store_path
 from storage.ingest_data.windows import Window
 
 
@@ -274,7 +273,7 @@ def _weight_for(record: dict[str, Any], configuration: dict[str, Any]) -> float:
 
 def _daily_field(row, day, settings, required, overlap):
     """Apply independent per-cell thresholds to scientific values and acquired labels."""
-    with xr.open_dataset(settings.products_dir.parent / row["relative_path"]) as data:
+    with xr.open_dataset(store_path(settings, row["relative_path"])) as data:
         y, x = overlap.slices(Window.of(row))
         fields = data[["polaris_sum", "polaris_count", "acquired"]]
         stats = fields.sel(timestamp=pd.Timestamp(day)).isel(y=y, x=x).load()
@@ -346,8 +345,9 @@ def combine_contributors(contributors, day):
     if not overlap.any().item():
         return None
     values, count = combine_daily_arrays(fields, weights)
+    sources = [key for key, (_, mask, _) in contributors.items() if (mask & overlap).any().item()]
     return (samples(values, overlap).assign(source_count=count.where(overlap, 0))
-            .expand_dims(timestamp=[pd.Timestamp(day)]))
+            .expand_dims(timestamp=[pd.Timestamp(day)]).assign_attrs(contributors=sources))
 
 
 def _combine_day(inputs, day, settings, target, grids, regrid):
@@ -355,7 +355,7 @@ def _combine_day(inputs, day, settings, target, grids, regrid):
     return combine_contributors(daily_contributors(inputs, day, settings, target, grids, regrid), day)
 
 
-def combination_groups(rows):
+def combination_groups(rows, pending=None):
     """Group compatible source tiles by variable, selectors, day and distinct dataset."""
     groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for row in rows:
@@ -364,66 +364,83 @@ def combination_groups(rows):
         # Domain describes the footprint. Height and other physical coordinates
         # must agree before fields can contribute to the same output.
         params = combination_parameters(row)
-        key = (row["variable"], json.dumps(params, sort_keys=True), row["month"])
+        key = (row["variable"], json.dumps(params, sort_keys=True, separators=(",", ":")), row["month"])
         variant = dataset_key(row)
-        for day in sorted({stamp[:10] for stamp in row["observations"]}):
+        for day in row["day_revisions"]:
+            if pending is not None and day not in pending.get(key, ()):
+                continue
             groups[key][day][variant].append(row)
     return groups
 
 
-def _withdraw_periods(series, month, settings):
-    """Remove affected derived files before rebuilding a now incomplete period."""
-    keep = []
-    for product in _read_jsonl(settings.product_index):
-        prefix = month if product["temporal_resolution"] == "Day" else month[:4]
-        if product["series_id"] == series and product["time_start"].startswith(prefix):
-            (settings.products_dir.parent / product["relative_path"]).unlink()
-        else:
-            keep.append(product)
-    _write_jsonl_atomically(settings.product_index, keep)
+def _eligible_groups(catalog, work):
+    """Decode one variable and month at a time, including during policy rechecks."""
+    if work is None:
+        pending = None
+        months = catalog.combination_months()
+    else:
+        pending = defaultdict(set)
+        for variable, parameters, day in work:
+            pending[variable, parameters, day[:7]].add(day)
+        months = sorted({(variable, month) for variable, _, month in pending})
+    for variable, month in months:
+        rows = catalog.support(variable=variable, first=month, last=month, combined=False)
+        for key, days in sorted(combination_groups(rows, pending).items()):
+            eligible = {day: inputs for day, inputs in days.items() if len(inputs) >= 2}
+            if eligible:
+                yield key, eligible
 
 
-def _combine(settings, regrid):
-    """Refresh days whose source revisions or combination settings changed."""
+def _withdraw_periods(series, month, settings, catalog):
+    """Withdraw intersecting daily partitions and calendar parents before rebuilding."""
+    start = pd.Timestamp(month)
+    stop = next_time_label(start, "1MS")
+    for product in catalog.products(series=series, start=start.isoformat(), stop=stop.isoformat()):
+        store_path(settings, product["relative_path"]).unlink()
+        catalog.delete_product(product["partition_id"])
+
+
+def _combination_target(settings, catalog):
+    """Resolve the target geometry once when the first eligible pair is found."""
     config = settings.combined_dataset
-    if not config.get("enabled"):
-        return []
-    rows = _read_jsonl(support_index(settings))
-    groups = combination_groups(rows)
-    if not any(len(v) >= 2 for days in groups.values() for v in days.values()):
-        return []
+    fields = catalog.variables()
     target_key = config["target_repository"], config["target_dataset"]
-    targets = {r["grid_id"]: r["spatial_resolution"] for r in rows if dataset_key(r) == target_key}
+    targets = {r["grid_id"]: r["spatial_resolution"] for r in fields if dataset_key(r) == target_key}
     if not targets and target_key[1] == "era5_single_level":
         # Geometry is independent of whether any target observations have arrived.
-        asset = ensure_grid_catalog(era5_template(), settings=settings)
+        asset = ensure_grid_catalog(era5_template(), settings=settings, catalog=catalog)
         with xr.open_dataset(settings.grids_dir / f"{asset.grid_id}.nc") as grid:
             ensure_bucket_lookup(asset, grid, settings=settings)
         targets[asset.grid_id] = .25
     if not targets:
         # Other configured targets may already have an identical grid in the store.
-        sources = {r["grid_id"]: r["spatial_resolution"] for r in rows if not r.get("combined")}
+        sources = {r["grid_id"]: r["spatial_resolution"] for r in fields if not r.get("combined")}
         if len(sources) != 1:
-            return []
+            return None
         targets = sources
     if len(targets) != 1:
         raise ValueError("Combination needs one ingested canonical target grid")
-    target_id, resolution = next(iter(targets.items()))
+    return next(iter(targets.items()))
+
+
+def _combine(settings, regrid, catalog, work):
+    """Refresh changed days one month at a time, sharing the target and source grids."""
+    config = settings.combined_dataset
     policy = stable_128_bit_id({k: v for k, v in config.items() if k != "cache_dir"})
     written = []
     changed = {}
     with ExitStack() as stack:
-        grids = {
-            gid: stack.enter_context(xr.open_dataset(settings.grids_dir / f"{gid}.nc"))
-            for gid in {target_id, *(r["grid_id"] for r in rows)}
-        }
-        target = grids[target_id]
-        if target.latitude.ndim != 1 or target.longitude.ndim != 1:
-            raise ValueError("The combination target must be rectilinear")
-        for (variable, parameters, month), days in sorted(groups.items()):
-            eligible = {d: variants for d, variants in days.items() if len(variants) >= 2}
-            if not eligible:
-                continue
+        grids = {}
+        for (variable, parameters, month), eligible in _eligible_groups(catalog, work):
+            if not grids:
+                geometry = _combination_target(settings, catalog)
+                if geometry is None:
+                    return []
+                target_id, resolution = geometry
+                target = stack.enter_context(xr.open_dataset(settings.grids_dir / f"{target_id}.nc"))
+                grids[target_id] = target
+                if target.latitude.ndim != 1 or target.longitude.ndim != 1:
+                    raise ValueError("The combination target must be rectilinear")
             sources = [
                 tile
                 for variants in eligible.values()
@@ -435,6 +452,8 @@ def _combine(settings, regrid):
                 or not sources[0]["units"]
             ):
                 raise ValueError(f"Incompatible or unknown units or aggregation for {variable}")
+            for gid in sorted({r["grid_id"] for r in sources} - grids.keys()):
+                grids[gid] = stack.enter_context(xr.open_dataset(settings.grids_dir / f"{gid}.nc"))
             info = dict(
                 repository=config["repository"],
                 dataset=config["dataset"],
@@ -457,9 +476,8 @@ def _combine(settings, regrid):
             if any(level.time_unit not in ("Day", "Month", "Year") for level in levels):
                 raise ValueError("Combined products must use Day, Month or Year")
             series = info["series_id"] = source_identity(info)
-            row = next(
-                (r for r in rows if r["series_id"] == series and r["month"] == month), None
-            )
+            existing = catalog.support(series=series, first=month, last=month)
+            row = existing[0] if existing else None
             if row is None:
                 row = dict(
                     info,
@@ -491,19 +509,20 @@ def _combine(settings, regrid):
                     continue
                 changes.append(result)
                 row["observations"][stamp] = signature
-                row["dependencies"][day] = dict(sources=dependencies, policy=policy)
+                # The signature already covers every tile revision and the policy.
+                # Keep the contributing dataset names for attribution.
+                row["dependencies"][day] = result.attrs.pop("contributors")
             if not changes and not withdrawn:
                 continue
-            if row not in rows:
-                rows.append(row)
             changed.setdefault(series, (info, set()))[1].add(month)
-            info["levels"] = register_variable(info, settings)
+            info["levels"] = register_variable(info, settings, catalog)
+            catalog.save_series(dataset_variant_identity(info)[0], info)
             row["levels"] = info["levels"]
-            path = settings.products_dir.parent / row["relative_path"]
+            path = store_path(settings, row["relative_path"], required=bool(existing))
             if withdrawn:
-                _withdraw_periods(series, month, settings)
+                _withdraw_periods(series, month, settings, catalog)
                 if not row["observations"]:
-                    rows.remove(row)
+                    catalog.delete_support(series, month)
                     path.unlink()
                     continue
             if path.exists():
@@ -514,26 +533,37 @@ def _combine(settings, regrid):
                         changes.append(old.isel(timestamp=keep).load())
             replacement = xr.concat(changes, dim="timestamp", join="exact").sortby("timestamp")
             _save_month(replacement, row, settings)
+            catalog.save_support(row)
         for info, months in changed.values():
+            series = info["series_id"]
+            rows = [r for year in sorted({month[:4] for month in months})
+                    for r in catalog.support(series=series, first=year+"-01", last=year+"-12")]
             written.extend(
                 publish_calendar(
-                    info, rows, months, target.cell_area.reset_coords(drop=True), settings
+                    info, rows, months,
+                    target.cell_area.reset_coords(drop=True), settings, catalog
                 )
             )
-    if changed:
-        _write_jsonl_atomically(support_index(settings), rows)
     return list({r["partition_id"]: r for r in written}.values())
 
 
 def combine_published(settings, regrid=None):
     """Run in a separate transaction while the caller holds the writer lock."""
-    from storage.ingest_data.ingest_data import validate_existing_store
-
-    if not settings.combined_dataset.get("enabled"):
+    config = settings.combined_dataset
+    if not config.get("enabled"):
         return []
-    with staged_store(settings) as staged:
-        written = _combine(staged, regrid or regrid_daily_to_target)
-        validate_existing_store(staged)
+    with open_catalog(settings) as catalog:
+        targets = {r["grid_id"] for r in catalog.variables(dataset=config["target_dataset"])
+                   if r["repository"] == config["target_repository"]}
+        revision = stable_128_bit_id(dict(policy={k: v for k, v in config.items() if k != "cache_dir"},
+                                          grids=sorted(targets)))
+        work = catalog.pending_combinations(revision)
+        if work == []:
+            return []
+    with staged_store(settings, stage_cache=True) as staged:
+        with open_catalog(staged, write=True) as catalog:
+            written = _combine(staged, regrid or regrid_daily_to_target, catalog, work)
+            catalog.finish_combination(revision)
     return written
 
 

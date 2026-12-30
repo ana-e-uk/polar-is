@@ -6,19 +6,20 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 
+from storage.catalog_store import open_catalog
 from storage.grid_topology import (
     canonical_grid, canonical_grid_id, carra_coordinates, domain_key, era5_template,
 )
 from storage.hierarchy import DAILY_SAMPLES, RESOLUTIONS, time_ranges
 from storage.ingest_data.combine_data import (
-    combination_groups, combine_contributors, daily_contributors, dataset_key,
+    combination_groups, combine_contributors, daily_contributors,
     regrid_daily_to_target,
 )
-from storage.ingest_data.incremental import combination_parameters, support_index
+from storage.ingest_data.incremental import combination_parameters
 from storage.ingest_data.product_partitions import dataset_variant_identity
 from storage.ingest_data.windows import Window
 from storage.query_data.layout import _coarsen_coordinate, _load_grid, _spatial_mask, query_stop
-from storage.query_data.query_data import _first_time_label, _read_jsonl
+from storage.query_data.query_data import _first_time_label
 
 
 def is_combined(q, settings):
@@ -32,7 +33,8 @@ def domain_grid(q, settings):
     key = domain_key(vars(q))
     if is_combined(q, settings):
         key = config["target_repository"], config["target_dataset"], None
-    rows = _read_jsonl(support_index(settings))
+    with open_catalog(settings) as catalog:
+        rows = catalog.variables(dataset=None if is_combined(q, settings) else q.dataset)
     for row in rows:
         if domain_key(row) == key or (row.get("combined") and is_combined(q, settings)):
             return _load_grid(settings.grids_dir / f"{row['grid_id']}.nc")
@@ -70,14 +72,14 @@ def _block(row, ranges, cadence, unit):
                 statistics=["polaris_covered_count", "polaris_min", "polaris_max"])
 
 
-def retained_blocks(q, settings, index):
+def retained_blocks(q, settings, index, filters):
     """Reuse complete daily summaries and unfinished native labels before requesting a file."""
     stale = {r.get("series_id") for r in index if r.get("stale")}
     last = (query_stop(q) - pd.Timedelta(seconds=1)).strftime("%Y-%m")
-    for row in _read_jsonl(support_index(settings)):
-        if (dataset_key(row) != (q.repository, q.dataset) or row["variable"] != q.variable
-                or row["additional_parameters"] != q.additional_parameters
-                or row["series_id"] in stale or not q.time_start.strftime("%Y-%m") <= row["month"] <= last):
+    with open_catalog(settings) as catalog:
+        rows = catalog.support(**filters, first=q.time_start.strftime("%Y-%m"), last=last)
+    for row in rows:
+        if row["series_id"] in stale:
             continue
         native = row["temporal_resolution"]
         cadence = "1D" if native in DAILY_SAMPLES else native
@@ -99,9 +101,10 @@ def source_days(q, settings):
     """Find contributors for the same variable and physical selectors, across all domains."""
     first = _first_time_label(q.time_start, RESOLUTIONS.get(q.time_unit, "1D"))
     stop = query_stop(q)
-    rows = (r for r in _read_jsonl(support_index(settings)) if r["variable"] == q.variable
-            and first.strftime("%Y-%m") <= r["month"] <= stop.strftime("%Y-%m")
-            and combination_parameters(r) == q.additional_parameters)
+    with open_catalog(settings) as catalog:
+        sources = catalog.support(variable=q.variable, combined=False,
+                                  first=first.strftime("%Y-%m"), last=stop.strftime("%Y-%m"))
+    rows = (r for r in sources if combination_parameters(r) == q.additional_parameters)
     return {day: inputs for days in combination_groups(rows).values()
             for day, inputs in days.items() if first <= pd.Timestamp(day) < stop}
 
@@ -152,5 +155,6 @@ def local_combined(q, settings, blocks):
                    additional_parameters=q.additional_parameters, aggregation=aggregation, units=units,
                    grid=grid, grid_id=gid, grid_y_start=y, grid_x_start=x,
                    shape=[stats.sizes["y"], stats.sizes["x"]], temporal_resolution="1D",
-                   series_id="local", month=day, memory=stats)
+                   series_id="local", month=day, memory=stats,
+                   contributors=stats.attrs.pop("contributors"))
         yield _block(row, [(day, day)], "1D", "Day")

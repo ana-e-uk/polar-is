@@ -8,7 +8,9 @@ import json
 import os
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -23,13 +25,15 @@ from polaris.services.job_service import (
     job_service,
 )
 from polaris.services.cleanup import cleanup_stale_outputs
+from polaris.services.query_log import log_rejected_request
 from polaris.services.result_serializer import (
     grid_mapping as _grid_mapping,
 )
 from storage.hierarchy import calendar_units
 from storage.ingest_data.publication import store_snapshot
 from storage.query_data.layout import _load_grid
-from storage.query_data.query_data import TIME_UNITS, _read_jsonl, available_combined_variants
+from storage.catalog_store import open_catalog
+from storage.query_data.query_data import TIME_UNITS, available_combined_variants, normalize_query
 
 
 class RegionRequest(BaseModel):
@@ -74,6 +78,7 @@ class JobRequest(BaseModel):
 
     query: QueryRequest
     outputs: list[str] = Field(min_length=1)
+    local_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,18 +149,12 @@ def api_settings() -> Settings:
 
 def _availability(settings: Settings) -> list[dict[str, Any]]:
     """Summarize dataset envelopes from the shared catalogs and index."""
-    if not settings.product_index.is_file() or not settings.datasets_catalog.is_file():
-        return []
-
-    datasets = {
-        record["dataset_variant_id"]: record
-        for record in _read_jsonl(settings.datasets_catalog)
-    }
+    with open_catalog(settings) as catalog:
+        datasets = {r["dataset_variant_id"]: r for r in catalog.datasets()}
+        envelopes = list(catalog.envelopes())
     grid_bounds: dict[tuple, dict[str, float]] = {}
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for record in _read_jsonl(settings.product_index):
-        if record.get("stale"):
-            continue
+    for record in envelopes:
         dataset = datasets.get(record["dataset_variant_id"])
         if dataset is None:
             continue
@@ -251,15 +250,9 @@ def _catalog(settings: Settings) -> dict[str, Any]:
     available_products: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
     combined = settings.combined_dataset
     combined_key = (combined.get("repository"), combined.get("dataset"))
-    variants = {r["dataset_variant_id"]: r for r in _read_jsonl(settings.datasets_catalog)}
-    for product in _read_jsonl(settings.product_index):
-        dataset = variants.get(product["dataset_variant_id"])
-        if product.get("stale") or dataset is None:
-            continue
-        key = (dataset["repository"], dataset["dataset"])
-        available_products.setdefault(key, set()).add(
-            (product["variable"], product["temporal_resolution"], int(product["coarseness_factor"]))
-        )
+    with open_catalog(settings) as catalog:
+        for repo, dataset, variable, time, factor in catalog.available_levels():
+            available_products.setdefault((repo, dataset), set()).add((variable, time, factor))
     repositories = []
     for repository_name, dataset_definitions in settings.name_docs.items():
         datasets = []
@@ -359,10 +352,69 @@ def get_availability(
         return {"rows": _availability(settings)}
 
 
+def job_request_context(
+    request: Request,
+    identity: ApiIdentity = Depends(api_identity),
+    settings: Settings = Depends(api_settings),
+) -> ApiIdentity:
+    """Keep the authenticated owner for submissions rejected before job creation."""
+    request.state.query_context = settings, identity.owner
+    return identity
+
+
+@app.exception_handler(RequestValidationError)
+async def rejected_query(request: Request, error: RequestValidationError):
+    """Record malformed query fields without logging credentials or unrelated requests."""
+    context = getattr(request.state, "query_context", None)
+    if context:
+        settings, owner = context
+        body = error.body if isinstance(error.body, dict) else {}
+        raw = body.get("query")
+        query = {k: v for k, v in raw.items() if k in QueryRequest.model_fields} if isinstance(raw, dict) else {}
+        local_only = request.url.path.endswith("/matches") or body.get("local_only") is True
+        log_rejected_request(settings, dict(query=query, outputs=body.get("outputs"), local_only=local_only),
+                             owner=owner, client=request.headers.get("X-Polaris-Client"))
+    return await request_validation_exception_handler(request, error)
+
+
+@app.post("/api/v1/matches")
+def matching_datasets(
+    request: JobRequest,
+    identity: ApiIdentity = Depends(job_request_context),
+    settings: Settings = Depends(api_settings),
+    x_polaris_client: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    """Expand an optional dataset into local variants for the ordinary query planner."""
+    def log_unmatched():
+        log_rejected_request(settings, dict(request.model_dump(), local_only=True),
+                             owner=identity.owner, client=x_polaris_client or "api")
+
+    try:
+        query = normalize_query(request.query.model_dump(), settings, discovery=True)
+    except ValueError as error:
+        log_unmatched()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    with store_snapshot(settings), open_catalog(settings) as catalog:
+        fields = catalog.variables(variable=query.variable, dataset=query.dataset)
+    matches = [
+        {key: field[key] for key in ("repository", "dataset", "additional_parameters")}
+        for field in fields
+        if (not query.repository or field["repository"] == query.repository)
+        and query.additional_parameters.items() <= field["additional_parameters"].items()
+        and (query.time_unit == "Source" or query.time_unit in calendar_units(
+            field["temporal_resolution"], include_native=True
+        ))
+    ]
+    # Each matching job is logged separately by the queue.
+    if not matches:
+        log_unmatched()
+    return matches
+
+
 @app.post("/api/v1/jobs", status_code=status.HTTP_202_ACCEPTED)
 def create_job(
     request: JobRequest,
-    identity: ApiIdentity = Depends(api_identity),
+    identity: ApiIdentity = Depends(job_request_context),
     settings: Settings = Depends(api_settings),
     x_polaris_client: str | None = Header(default=None),
 ) -> dict[str, Any]:
@@ -375,6 +427,7 @@ def create_job(
             settings,
             enforce_owner_limit=identity.enforce_owner_limit,
             client=x_polaris_client or "api",
+            local_only=request.local_only,
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

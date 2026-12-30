@@ -6,6 +6,8 @@ import pandas as pd
 import xarray as xr
 
 from polaris.config import get_settings
+from storage.catalog_store import open_catalog
+from tests.catalog_fixtures import seed_catalog
 from storage.query_data.executor import execute_query
 
 
@@ -40,11 +42,9 @@ def _settings(tmp_path):
     settings = replace(
         get_settings(),
         grids_dir=tmp_path / "catalogs" / "grids",
-        grids_catalog=tmp_path / "catalogs" / "grids.jsonl",
-        datasets_catalog=tmp_path / "catalogs" / "datasets.jsonl",
         bucket_lookup_dir=tmp_path / "bucket_lookup",
         products_dir=tmp_path / "products",
-        product_index=tmp_path / "metadata.jsonl",
+        catalog_db=tmp_path / "catalog.sqlite",
         _query_results=tmp_path / "results",
     )
     grid = xr.Dataset(
@@ -59,23 +59,18 @@ def _settings(tmp_path):
     )
     settings.grids_dir.mkdir(parents=True)
     grid.to_netcdf(settings.grids_dir / f"{GRID_ID}.nc")
-    _write_jsonl(
-        settings.datasets_catalog,
-        [
-            {
-                "dataset_variant_id": VARIANT_ID,
-                "repository": "noaancei",
-                "dataset": "emsst",
-                "additional_parameters": {},
-                "variables": {
-                    "sea_surface_temperature": {
-                        "units": "K",
-                        "source_temporal_resolution": "1D",
-                    }
-                },
+    dataset = {
+        "dataset_variant_id": VARIANT_ID,
+        "repository": "noaancei",
+        "dataset": "emsst",
+        "additional_parameters": {},
+        "variables": {
+            "sea_surface_temperature": {
+                "units": "K",
+                "source_temporal_resolution": "1D",
             }
-        ],
-    )
+        },
+    }
     _write_jsonl(
         settings.bucket_lookup_dir / f"{GRID_ID}.jsonl",
         [
@@ -127,26 +122,24 @@ def _settings(tmp_path):
     product_path = tmp_path / relative_path
     product_path.parent.mkdir(parents=True)
     product.to_netcdf(product_path)
-    _write_jsonl(
-        settings.product_index,
-        [
-            {
-                "partition_id": PARTITION_ID,
-                "dataset_variant_id": VARIANT_ID,
-                "variable": "sea_surface_temperature",
-                "grid_id": GRID_ID,
-                "temporal_resolution": "Day",
-                "coarseness_factor": 1,
-                "time_start": "2020-01-01T00:00:00",
-                "time_end": "2020-01-02T00:00:00",
-                "grid_y_start": 0,
-                "grid_y_stop": 1,
-                "grid_x_start": 0,
-                "grid_x_stop": 2,
-                "relative_path": relative_path,
-            }
-        ],
-    )
+    records = [
+        {
+            "partition_id": PARTITION_ID,
+            "dataset_variant_id": VARIANT_ID,
+            "variable": "sea_surface_temperature",
+            "grid_id": GRID_ID,
+            "temporal_resolution": "Day",
+            "coarseness_factor": 1,
+            "time_start": "2020-01-01T00:00:00",
+            "time_end": "2020-01-02T00:00:00",
+            "grid_y_start": 0,
+            "grid_y_stop": 1,
+            "grid_x_start": 0,
+            "grid_x_stop": 2,
+            "relative_path": relative_path,
+        }
+    ]
+    seed_catalog(settings, dataset, records)
     return settings
 
 
@@ -259,9 +252,9 @@ def test_executor_refines_bucket_window_and_removes_empty_edges(tmp_path):
         coords={"timestamp": pd.date_range("2020-01-01", periods=2, freq="1D")},
     )
     product.to_netcdf(product_path)
-    records = [json.loads(line) for line in settings.product_index.read_text().splitlines()]
-    records[0]["grid_x_stop"] = 4
-    _write_jsonl(settings.product_index, records)
+    with open_catalog(settings, write=True) as catalog:
+        row, = catalog.products()
+        catalog.save_product(dict(row, grid_x_stop=4))
 
     result = execute_query(
         _query(

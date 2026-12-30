@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from tests.catalog_fixtures import read_grids
 from storage.grid_topology import (
     add_grid_topology,
     canonical_grid,
@@ -54,7 +55,7 @@ def _projected_grid():
 def _settings(tmp_path):
     return SimpleNamespace(
         grids_dir=tmp_path / "catalogs" / "grids",
-        grids_catalog=tmp_path / "catalogs" / "grids.jsonl",
+        catalog_db=tmp_path / "catalog.sqlite",
     )
 
 
@@ -92,7 +93,7 @@ def test_identical_grid_is_written_once(tmp_path):
     second = ensure_grid_catalog(_rectilinear_grid(), settings=settings)
 
     assert first == second
-    assert len(settings.grids_catalog.read_text().splitlines()) == 1
+    assert read_grids(settings) == [first.to_dict()]
     assert len(list(settings.grids_dir.glob("*.nc"))) == 1
 
 

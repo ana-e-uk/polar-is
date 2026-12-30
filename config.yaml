@@ -14,12 +14,10 @@ query_log: storage/data/query_log.jsonl
 
 ############ storage catalogs and products ###########
 catalogs_dir: storage/data/catalogs
-datasets_catalog: storage/data/catalogs/datasets.jsonl
-grids_catalog: storage/data/catalogs/grids.jsonl
 grids_dir: storage/data/catalogs/grids
 bucket_lookup_dir: storage/data/bucket_lookup
 products_dir: storage/data/products
-product_index: storage/data/metadata.jsonl
+catalog_db: storage/data/catalog.sqlite
 
 ############ combined dataset ###########
 combined_dataset:
@@ -94,6 +92,7 @@ name_docs: {
   "copernicusclimatedatastore": {
     "era5_single_level": {
       "display_name": "ERA5 Single Levels",
+      "citation": "Hersbach, H. et al. (2023). ERA5 hourly data on single levels from 1940 to present. Copernicus Climate Change Service. https://doi.org/10.24381/cds.adbb2d47",
       "grid": {
         "type": "rectilinear",
         "name": "regular",
@@ -131,6 +130,7 @@ name_docs: {
     },
     "carra_height": {
       "display_name": "CARRA Height Levels",
+      "citation": "Copernicus Climate Change Service. CARRA Arctic regional reanalysis on height levels from 1991 to present. https://doi.org/10.24381/cds.8679900d",
       "grid": {
         "type": "projected",
         "name": "lambert-conformal",
@@ -152,6 +152,7 @@ name_docs: {
     },
     "carra_single_level": {
       "display_name": "CARRA Single Levels",
+      "citation": "Schyberg, H. et al. (2020). Arctic regional reanalysis on single levels from 1991 to present. Copernicus Climate Change Service. https://doi.org/10.24381/cds.713858f6",
       "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [2.5], "units": "km"},
       "variables": {"t2m": "2m_temperature"},
       "additional_parameters": {"region": ["east", "west"]},
@@ -159,6 +160,7 @@ name_docs: {
     },
     "carra_pressure_level": {
       "display_name": "CARRA Pressure Levels (hPa)",
+      "citation": "Copernicus Climate Change Service. CARRA Arctic regional reanalysis on pressure levels from 1991 to present. https://doi.org/10.24381/cds.e3c841ad",
       "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [2.5], "units": "km"},
       "variables": {"ccl": "cloud_cover", "z": "geopotential", "t": "temperature"},
       "additional_parameters": {"region": ["east", "west"], "pressure_level": [70, 50, 30, 20, 10]},
@@ -166,6 +168,7 @@ name_docs: {
     },
     "cerra_single_level": {
       "display_name": "CERRA Single Levels",
+      "citation": "Copernicus Climate Change Service. CERRA sub-daily regional reanalysis for Europe on single levels. https://doi.org/10.24381/cds.622a565a",
       "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [5.5], "units": "km"},
       "variables": {"sde": "snow_depth", "snom": "snowmelt"},
       "additional_parameters": {},
@@ -173,6 +176,7 @@ name_docs: {
     },
     "cerra_daily": {
       "display_name": "CERRA Daily",
+      "citation": "Copernicus Climate Change Service. CERRA-Land regional reanalysis for Europe, daily total precipitation. https://doi.org/10.24381/cds.a7f3cd0b",
       "grid": {"type": "projected", "name": "lambert-conformal", "resolution": [5.5], "units": "km"},
       "variables": {"tp": "total_precipitation"},
       "additional_parameters": {},
@@ -180,6 +184,7 @@ name_docs: {
     },
     "eobs_daily": {
       "display_name": "E-OBS Daily Ensemble Mean",
+      "citation": "Copernicus Climate Change Service. E-OBS daily gridded meteorological data for Europe from 1950 to present. https://doi.org/10.24381/cds.151d3ec6",
       "grid": {"type": "rectilinear", "name": "regular", "resolution": [0.1], "units": "degrees", "longitude_origin": -180},
       "variables": {"tg": "mean_air_temperature"},
       "additional_parameters": {},
@@ -189,6 +194,7 @@ name_docs: {
   "nasaearthdata": {
     "merra2_m2i1nxint": {
       "display_name": "MERRA-2 M2I1NXINT",
+      "citation": "Global Modeling and Assimilation Office (2015). MERRA-2 hourly instantaneous vertically integrated diagnostics, M2I1NXINT V5.12.4. NASA GES DISC. https://doi.org/10.5067/G0U6NGQ3BLE0",
       "grid": {"type": "rectilinear", "name": "regular", "resolution": ["0.5 x 0.625"], "units": "degrees"},
       "variables": {"THV": "vertically_integrated_virtual_potential_temperature"},
       "additional_parameters": {},
@@ -198,6 +204,7 @@ name_docs: {
   "noaancei": {
     "emsst": {
       "display_name": "EMSST Acession 0187983",
+      "citation": "Tomita, H. and Hihara, T. (2019). Ensemble Median Global sea surface temperature dataset. NOAA NCEI Accession 0187983. https://www.ncei.noaa.gov/archive/accession/0187983",
       "grid": {
         "type": "rectilinear",
         "name": "regular",
@@ -212,6 +219,7 @@ name_docs: {
     },
     "whoi_cdr": {
       "display_name": "WHOI Climate Data Record SST V.2",
+      "citation": "Clayson, C. A., Brown, J. and NOAA CDR Program (2016). NOAA Climate Data Record of Sea Surface Temperature, WHOI Version 2. NOAA NCEI. https://doi.org/10.7289/V5FB510W",
       "grid": {
         "type": "rectilinear",
         "name": "regular",

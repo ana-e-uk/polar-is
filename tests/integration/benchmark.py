@@ -12,8 +12,8 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 
+from tests.catalog_fixtures import read_products
 from storage.ingest_data.estimate import estimate_file, preview_ingestion
-from storage.ingest_data.product_partitions import _read_jsonl
 from storage.limits import storage_bytes
 from storage.query_data import reads
 from storage.query_data.executor import execute_plan
@@ -96,7 +96,7 @@ def report(case):
         if sys.platform != "darwin":
             peak *= 1024
         products = Counter()
-        for item in _read_jsonl(s.product_index):
+        for item in read_products(s):
             products[f"{item['temporal_resolution']}/{item['coarseness_factor']}"] += item["size_bytes"]
         components = dict(
             products=sum(products.values()),

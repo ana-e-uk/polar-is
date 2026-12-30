@@ -144,6 +144,18 @@ def product_policy(record, native, settings):
     return union_levels(result)
 
 
+def next_time_label(timestamp: datetime, resolution: str) -> datetime:
+    if resolution in FIXED_STEPS:
+        return timestamp + FIXED_STEPS[resolution].to_pytimedelta()
+    if resolution == "1MS":
+        if timestamp.month == 12:
+            return datetime(timestamp.year + 1, 1, 1)
+        return datetime(timestamp.year, timestamp.month + 1, 1)
+    if resolution == "1YS":
+        return datetime(timestamp.year + 1, 1, 1)
+    raise ValueError(f"Unsupported coverage resolution: {resolution!r}")
+
+
 def partition_periods(timestamps, time_unit):
     """Group fine products by month and calendar rollups by year."""
     return timestamps.to_period("M" if time_unit in {"Source", "Hour", "Day"} else "Y")

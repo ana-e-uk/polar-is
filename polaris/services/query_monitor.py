@@ -5,22 +5,23 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
 
 from polaris.config import get_settings
 from polaris.services.acquisition import proposal_for, run_records
+from polaris.services.query_service import _bounded_plan
 from storage.catalog import stable_128_bit_id
 from storage.hierarchy import HierarchyLevel
-from storage.ingest_data.downloaded_manifest import _write_jsonl_atomically
+from storage.ingest_data.downloaded_manifest import iter_jsonl
 from storage.ingest_data.get_remote_data.get_remote_data import describe_requests, merge_policies
-from storage.ingest_data.incremental import support_index
-from storage.ingest_data.ingest_data import _ingestion_lock, validate_existing_store
-from storage.ingest_data.product_partitions import _read_jsonl, dataset_variant_identity
-from storage.ingest_data.publication import staged_store, store_snapshot
+from storage.catalog_store import open_catalog
+from storage.ingest_data.ingest_data import _ingestion_lock
+from storage.ingest_data.product_partitions import dataset_variant_identity
+from storage.ingest_data.publication import staged_store, store_path, store_snapshot
 from storage.limits import storage_budget, storage_bytes
-from storage.query_data.query_data import _plan
 
 
 def _key(row):
@@ -33,27 +34,42 @@ def _demand(settings, now):
     half_life = settings.access["half_life_days"]
     scores = Counter()
     proposals = {}
-    ignored = 0
-    entries = _read_jsonl(settings.query_log)
-    for entry in entries:
+    ignored = total = 0
+    counts, usage, downloads = Counter(), Counter(), Counter()
+    for entry in iter_jsonl(settings.query_log):
+        total += 1
         try:
             age = (now - datetime.fromisoformat(entry["submitted_at"])).total_seconds()
             weight = 2 ** (-max(age, 0) / (86400 * half_life))
-            plan = _plan(entry["query"], settings)
-        except (ValueError, KeyError, TypeError):
+            key = json.dumps(entry["query"], sort_keys=True)
+        except (ValueError, KeyError, TypeError, OverflowError):
             ignored += 1
+            continue
+        counts[key] += 1
+        usage[key] += weight
+        if not entry.get("local_only"):
+            downloads[key] += weight
+
+    # Plan repeated requests once while preserving every attempt's contribution.
+    for query, count in counts.items():
+        try:
+            plan = _bounded_plan(json.loads(query), settings)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            ignored += count
             continue
         used = {
             _key(g.group.blocks[ref.block])
             for g in plan.coverage.groups for s in g.layout.selections for ref in s.inputs
         }
         for key in used:
-            scores[key] += weight
+            scores[key] += usage[query]
+        if not downloads[query]:
+            continue
         proposal = proposal_for(plan, settings, for_monitor=True)
         if proposal and proposal["records"]:
             item = proposals.setdefault(proposal["id"], dict(proposal, score=0.0))
-            item["score"] += weight
-    return scores, proposals.values(), len(entries), ignored
+            item["score"] += downloads[query]
+    return scores, proposals.values(), total, ignored
 
 
 def propose(settings, *, now=None):
@@ -65,14 +81,11 @@ def propose(settings, *, now=None):
     with store_snapshot(settings):
         budget = storage_budget(settings)
         scores, candidates, count, ignored = _demand(settings, now)
-        rows = _read_jsonl(settings.product_index)
-        support = _read_jsonl(support_index(settings))
-        catalog = _read_jsonl(settings.datasets_catalog)
-        variants = {entry["dataset_variant_id"]: entry for entry in catalog}
-        combined = {r["series_id"] for r in support if r.get("combined")}
         groups = defaultdict(list)
-        for row in rows:
-            groups[_key(row)].append(row)
+        with open_catalog(settings) as catalog:
+            variants = {entry["dataset_variant_id"]: entry for entry in catalog.datasets()}
+            for row in catalog.inventory():
+                groups[_key(row)].append(row)
         levels = []
         for key, items in sorted(groups.items()):
             variant, variable, unit, factor = key
@@ -90,11 +103,13 @@ def propose(settings, *, now=None):
                 last_label=max(r["time_end"] for r in items),
                 level=retained, score=scores[key],
                 partitions=[r["partition_id"] for r in items],
-                bytes=sum((settings.products_dir.parent / r["relative_path"]).stat().st_size
-                          for r in items),
-                protected=any(r["series_id"] in combined for r in items),
+                bytes=sum(r["size_bytes"] for r in items),
+                protected=bool(items[0]["combined"]),
             ))
-        snapshot = stable_128_bit_id([rows, support, catalog])
+        snapshot = None
+        if settings.catalog_db.is_file():
+            with settings.catalog_db.open("rb") as stream:
+                snapshot = hashlib.file_digest(stream, "sha256").hexdigest()
     remaining = Counter(key[:2] for key in groups)
     keep, remove = [], []
     projected = budget.current_data_bytes
@@ -151,27 +166,13 @@ def _retire(levels, settings):
     for level in levels:
         retired[level["variant"], level["variable"]].append(level["level"])
     with staged_store(settings) as staged:
-        catalog = _read_jsonl(staged.datasets_catalog)
-        for entry in catalog:
-            for variable, policy in entry["variables"].items():
-                drop = retired.get((entry["dataset_variant_id"], variable), ())
-                policy["levels"] = [level for level in policy["levels"] if level not in drop]
-                if not policy["levels"]:
-                    raise ValueError("Cannot remove the last managed level")
-        support = _read_jsonl(support_index(staged))
-        for row in support:
-            drop = retired.get((dataset_variant_identity(row)[0], row["variable"]), ())
-            row["levels"] = [level for level in row["levels"] if level not in drop]
-        keep = []
-        for row in _read_jsonl(staged.product_index):
-            if row["partition_id"] in ids:
-                (staged.products_dir.parent / row["relative_path"]).unlink()
-            else:
-                keep.append(row)
-        _write_jsonl_atomically(staged.product_index, keep)
-        _write_jsonl_atomically(staged.datasets_catalog, catalog)
-        _write_jsonl_atomically(support_index(staged), support)
-        validate_existing_store(staged)
+        with open_catalog(staged, write=True) as catalog:
+            for (variant, variable), drop in retired.items():
+                catalog.retire_levels(variant, variable, drop)
+            for pid in ids:
+                row, = catalog.products(pid=pid)
+                store_path(staged, row["relative_path"]).unlink()
+                catalog.delete_product(pid)
 
 
 def apply_plan(plan, approval_id, settings):
@@ -184,7 +185,6 @@ def apply_plan(plan, approval_id, settings):
             raise ValueError("Storage, workload or limits changed. Review a new proposal.")
         if not current["executable"]:
             raise ValueError("Insufficient storage or download allowance")
-        validate_existing_store(settings)
         if current["remove"]:
             _retire(current["remove"], settings)
         result = run_records(current["records"], settings)

@@ -15,6 +15,7 @@ import xarray as xr
 from polaris.config import get_settings
 from storage import hierarchy
 from storage.bucket_lookup import bucket_windows
+from storage.catalog_store import empty_catalog_bytes
 from storage.grid_topology import carra_coordinates, era5_template
 from storage.hierarchy import (
     DAILY_SAMPLES, FREQUENCIES, complete_period_labels, normalize_temporal_resolution,
@@ -23,7 +24,7 @@ from storage.hierarchy import (
 from storage.ingest_data.aggregate_data import infer_native_temporal_resolution
 from storage.ingest_data.incremental import check_cadence, ingest_batch, resolve_grid
 from storage.ingest_data.ingest_data import (
-    _read_data_to_manage, _validate_request, check_data, check_disk_capacity, validate_existing_store,
+    _read_data_to_manage, _validate_request, check_data, check_disk_capacity,
 )
 from storage.ingest_data.publication import staged_store, store_snapshot
 from storage.ingest_data.standardize import prepare_source, read_metadata, standardize
@@ -39,7 +40,7 @@ def _cells(window, factor=1):
 
 
 def estimate_ingestion(file_bytes, grid, timestamps, cadence, policy=None, *,
-                       reuse_grid=False, crop=None, settings=None, buckets=None):
+                       reuse_grid=False, crop=None, settings=None, buckets=None, reuse_catalog=False):
     """Estimate fresh managed bytes and elapsed seconds without opening a data field."""
     settings = settings or get_settings()
     policy = {"aggregation": "average"} if policy is None else policy
@@ -111,8 +112,10 @@ def estimate_ingestion(file_bytes, grid, timestamps, cadence, policy=None, *,
         products.append(dict(**product, labels=len(labels), files=files,
                              estimated_bytes=round(size)))
     product_files = sum(row["files"] for row in products)
-    index = (1_200 + 950 * product_files + 1_300 * support_files
-             + len(tiles) * (23 * len(dates) + 15 * days))
+    # Allow for SQLite pages, indexed product rows and monthly continuation records.
+    index = (0 if reuse_catalog else empty_catalog_bytes()) + (
+        475 * product_files + 270 * support_files + len(tiles) * (23 * len(dates) + 15 * days)
+    )
     breakdown = dict(products=sum(row["estimated_bytes"] for row in products),
                      continuation=round(support), grid_and_buckets=grid_bytes, indexes=index)
     added = sum(breakdown.values())
@@ -160,7 +163,7 @@ def _provider_buckets(name, configuration):
     return bucket_windows(_grid(name), "0" * 32, dict(configuration))
 
 
-def estimate_provider_requests(record, requests, settings, *, reuse_grid):
+def estimate_provider_requests(record, requests, settings, *, reuse_grid, reuse_catalog=False):
     """Price one variable and rectangle together so monthly transfers can complete a year."""
     name = policy_grid(record)
     grid = _grid(name)
@@ -180,7 +183,8 @@ def estimate_provider_requests(record, requests, settings, *, reuse_grid):
     observations = [_cells(crop) * len(labels) for labels in ranges]
     transfers = [8 * n + 65536 for n in observations]
     cost = estimate_ingestion(sum(transfers), grid, dates, cadence, record, crop=crop,
-                              settings=settings, reuse_grid=reuse_grid, buckets=buckets)
+                              settings=settings, reuse_grid=reuse_grid, buckets=buckets,
+                              reuse_catalog=reuse_catalog)
     # Charge shared geometry once and apportion the batch products by input count.
     geometry = cost["estimated_bytes"]["grid_and_buckets"]
     remaining = cost["estimated_added_bytes"] - geometry
@@ -233,7 +237,6 @@ def preview_ingestion(path, policy, *, settings=None):
     record = dict(policy, file_paths=[str(Path(path).resolve())], keep_source=True)
     started = perf_counter()
     with store_snapshot(settings), staged_store(settings, publish=False) as staged:
-        validate_existing_store(staged)
         before = storage_bytes(staged)
         records, size = check_data([record], staged)
         check_disk_capacity(size, staged)
@@ -242,7 +245,6 @@ def preview_ingestion(path, policy, *, settings=None):
         manifest = scratch / "standardized.jsonl"
         standardize(records, scratch, manifest, settings=staged)
         written = ingest_batch(read_metadata(manifest), staged)
-        validate_existing_store(staged)
         after = storage_bytes(staged)
     return dict(input_bytes=size, managed_bytes_before=before, managed_bytes_after=after,
                 storage_delta_bytes=after-before, partitions_written=len(written),

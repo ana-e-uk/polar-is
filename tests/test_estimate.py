@@ -8,6 +8,7 @@ import pytest
 import xarray as xr
 
 from storage.hierarchy import default_levels
+from storage.catalog_store import empty_catalog_bytes
 from storage.ingest_data.estimate import estimate_file, estimate_ingestion, main
 from storage.ingest_data.windows import Window
 
@@ -37,6 +38,8 @@ def test_hierarchy_and_reusable_grid(grid, monkeypatch):
     reused = estimate_ingestion(500_000, grid, dates, "1H", reuse_grid=True)
     assert fresh["estimated_added_bytes"] - reused["estimated_added_bytes"] == (
         fresh["estimated_bytes"]["grid_and_buckets"])
+    existing = estimate_ingestion(500_000, grid, dates, "1H", reuse_catalog=True)
+    assert fresh["estimated_added_bytes"] - existing["estimated_added_bytes"] == empty_catalog_bytes()
     daily = dict(aggregation="accumulated", levels=[dict(space="source", time="day")])
     smaller = estimate_ingestion(500_000, grid, dates, "1H", daily)
     assert 0 < smaller["estimated_added_bytes"] < fresh["estimated_added_bytes"]

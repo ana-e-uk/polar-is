@@ -30,7 +30,7 @@ See the [system overview](DEV_docs.md#system-overview) for more information.
 
 Open the [POLARIS Data Explorer](https://iharpv.cs.umn.edu).
 1. **Explore available data.** Click **Available data** to view stored datasets, variables, geographic coverage, and time intervals.
-2. **Select a dataset and variable.** Provide any additional parameters required by the dataset, such as measurement height or region.
+2. **Choose a variable.** Leave Dataset on **All available** to search stored datasets, or choose one dataset to allow download requests. Filter by height, region or pressure level where applicable.
 3. **Select a region.** Click **Draw region** and draw a rectangle on the map, or enter its geographic bounds.
 4. **Select a time interval.** Enter the start and end dates.
 5. **Configure the query.** Choose the spatial resolution, temporal resolution, function, and aggregation method.
@@ -38,7 +38,7 @@ Open the [POLARIS Data Explorer](https://iharpv.cs.umn.edu).
 
 If data outside POLARIS storage are required, POLARIS displays the proposed download and its estimated size before proceeding.
 
-You can pin plots to compare results from multiple queries. Use the **NetCDF** links under **Downloads** to save the returned data.
+Pin plots to compare results, open **Data citations** for source references, or use the **NetCDF** links under **Downloads** to save the data.
 
 
 ## Command-line interface
@@ -150,7 +150,7 @@ For example, a Combined sea surface temperature query can use overlapping observ
 
 ### Data citations
 
-When using data obtained by POLARIS, cite the original datasets and identify the subset used in your analysis.
+When using data obtained by POLARIS, cite the original datasets and identify the subset used in your analysis. The CLI prints citations after each successful data or plot download.
 
 *NOAA Climate Data Record (CDR) of Sea Surface Temperature - WHOI, Version 2*
 

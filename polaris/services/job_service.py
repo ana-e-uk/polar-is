@@ -21,7 +21,7 @@ from polaris.services.query_service import (
     validate_job_request,
     reviewed_download,
 )
-from polaris.services.query_log import append_query_log, normalize_query_client
+from polaris.services.query_log import append_query_log, log_rejected_request
 
 
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "expired"})
@@ -97,6 +97,18 @@ class JobService:
         self._jobs: dict[str, Job] = {}
         self._lock = RLock()
 
+    def _check_capacity(self, owner, enforce_owner_limit):
+        """Check both limits under the same lock that reserves the queue slot."""
+        active = [job for job in self._jobs.values()
+                  if job.status in {"queued", "running", "awaiting_approval"}]
+        if len(active) >= self.max_active_jobs:
+            raise JobQueueFull("Polar-is is busy; try again shortly")
+        if enforce_owner_limit and sum(job.owner == owner for job in active) >= self.max_queued_per_owner + 1:
+            raise JobQueueFull(
+                "Your Polar-is job limit has been reached; "
+                "wait for a job to finish and try again"
+            )
+
     def submit(
         self,
         query: dict[str, Any],
@@ -106,38 +118,28 @@ class JobService:
         *,
         enforce_owner_limit: bool = True,
         client: str = "api",
+        local_only: bool = False,
     ) -> Job:
-        requested = validate_job_request(query, outputs, settings)
-        self.cleanup_expired()
-        with self._lock:
-            total_active = sum(
-                job.status in {"queued", "running", "awaiting_approval"} for job in self._jobs.values()
-            )
-            if total_active >= self.max_active_jobs:
-                raise JobQueueFull("Polar-is is busy; try again shortly")
-            if enforce_owner_limit:
-                active = sum(
-                    job.owner == owner and job.status in {"queued", "running", "awaiting_approval"}
-                    for job in self._jobs.values()
+        """Record one admission decision, regardless of later download choices."""
+        try:
+            requested = validate_job_request(query, outputs, settings, local_only=local_only)
+            self.cleanup_expired()
+            with self._lock:
+                self._check_capacity(owner, enforce_owner_limit)
+                job = Job(uuid4().hex, owner, dict(query), requested,
+                          decision="decline" if local_only else None)
+                append_query_log(
+                    settings.query_log, job_id=job.job_id, client=client, owner=owner,
+                    outputs=requested, query=job.query, submitted_at=job.created_at,
+                    local_only=local_only,
                 )
-                if active >= self.max_queued_per_owner + 1:
-                    raise JobQueueFull(
-                        "Your Polar-is job limit has been reached; "
-                        "wait for a job to finish and try again"
-                    )
-            job = Job(uuid4().hex, owner, dict(query), requested)
-            append_query_log(
-                settings.query_log,
-                job_id=job.job_id,
-                client=normalize_query_client(client),
-                owner=owner,
-                outputs=requested,
-                query=job.query,
-                submitted_at=job.created_at,
-            )
-            self._jobs[job.job_id] = job
-            job.future = self._executor.submit(self._run, job.job_id, settings)
-            return job
+                self._jobs[job.job_id] = job
+                job.future = self._executor.submit(self._run, job.job_id, settings)
+                return job
+        except (ValueError, JobQueueFull):
+            log_rejected_request(settings, dict(query=query, outputs=outputs, local_only=local_only),
+                                 owner=owner, client=client)
+            raise
 
     def _run(self, job_id: str, settings: Settings) -> None:
         with self._lock:

@@ -71,7 +71,7 @@ Temporal partition boundaries are determined by `partition_periods()` in `storag
 Changing this function affects how new products are grouped into files. Existing files retain their previous layout until they are migrated or rebuilt.
 
 ## Metadata
-The product index is stored in `metadata.jsonl`. Each line describes one stored partition and includes information used to locate it.
+The SQLite catalog (`catalog.sqlite`) links partitions to shared datasets, variables, grids, windows and hierarchy levels. Each ingestion batch updates the catalog in one transaction. Use a fresh data directory for stores previously indexed by JSONL.
 
 | Metadata | Description |
 |---|---|
@@ -253,6 +253,7 @@ Each record specifies the files containing the observations. Multiple files in t
 A local file can appear in separate records for distinct variables and pressure levels.
 For CARRA pressure levels, specify `region` and a numeric `pressure_level` in hPa.
 Each selection has its own matching management policy. Local manifest inputs are preserved.
+For files on another cluster node, mount its directory on the Polaris host and use the absolute mounted paths in `file_paths`. A read-only mount is sufficient. Keep the managed store, including native products, on one filesystem.
 
 Standardization converts absolute temperatures in Celsius to kelvin by adding 273.15
 after decoding packed values. It preserves missing values and leaves kelvin values unchanged.
@@ -317,7 +318,7 @@ For remote acquisition, run the same driver with management policy containing `r
   --data-to-manage ./data_to_manage.json
 ```
 
-New observations can be added to an existing dataset without rebuilding the entire store. 
+Ingestion validates changed files and assumes untouched files are unchanged. To audit the full catalog and file inventory, run `.venv/bin/python -m storage.ingest_data.ingest_data --validate-store`.
 
 If ingestion stops after a complete standardized checkpoint has been created, correct the underlying problem and resume aggregation.
 
@@ -344,7 +345,7 @@ The default configuration is defined under combined_dataset in `config.yaml`.
 | `weights` | `{}` | Dataset-specific weight overrides |
 | `levels` | Configured list | Hierarchy levels to store for Combined data |
 
-Combination runs automatically after successful source ingestion. 
+Combination runs after source ingestion and checks changed days, including previously disjoint sources. A policy change triggers a new review of eligible days.
 
 To retry combination independently, run the following command.
 
@@ -357,7 +358,7 @@ The query system determines which stored observations are necessary to answer a 
 
 **Query planning**
 1. Identify requested data and spatial and temporal grid.
-2. Use bucket lookups and `metadata.jsonl` to locate candidate partitions.
+2. Use bucket lookups and the SQLite catalog to locate candidate partitions.
 3. Check the actual observation coverage and select suitable hierarchy levels.
 4. Identify the remaining observations that require additional acquisition or estimation.
 

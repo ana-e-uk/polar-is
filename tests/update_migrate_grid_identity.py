@@ -49,7 +49,13 @@ def _write_jsonl(path: Path, records: list[dict]) -> None:
 def migrate_grid_identity(settings: Settings | None = None) -> dict[str, str]:
     """Apply geometry-only IDs and keep one lookup per distinct grid."""
     settings = settings or get_settings()
-    records = _read_jsonl(settings.grids_catalog)
+    # This standalone migration predates the SQLite store.
+    root = settings.grids_dir.parent.parent
+    if (root / "catalog.sqlite").exists():
+        raise ValueError("Grid identity migration applies only to legacy JSONL stores")
+    grids_catalog = settings.grids_dir.parent / "grids.jsonl"
+    product_index = root / "metadata.jsonl"
+    records = _read_jsonl(grids_catalog)
     old_to_new: dict[str, str] = {}
     new_records: dict[str, dict] = {}
     grids: dict[str, xr.Dataset] = {}
@@ -98,17 +104,17 @@ def migrate_grid_identity(settings: Settings | None = None) -> dict[str, str]:
         ]
         _write_jsonl(lookup_path, lookup_records)
 
-    product_records = _read_jsonl(settings.product_index)
+    product_records = _read_jsonl(product_index)
     for record in product_records:
         record["grid_id"] = old_to_new[record["grid_id"]]
-        product_path = settings.product_index.parent / record["relative_path"]
+        product_path = product_index.parent / record["relative_path"]
         with h5netcdf.File(product_path, "r+") as product:
             product.attrs["grid_id"] = record["grid_id"]
 
-    _write_jsonl(settings.grids_catalog, list(new_records.values()))
-    _write_jsonl(settings.product_index, product_records)
+    _write_jsonl(grids_catalog, list(new_records.values()))
+    _write_jsonl(product_index, product_records)
 
-    backup = settings.product_index.parent / "backups" / "grid_id_migration"
+    backup = product_index.parent / "backups" / "grid_id_migration"
     backup.mkdir(parents=True, exist_ok=True)
     for old_id, new_id in old_to_new.items():
         if old_id == new_id:

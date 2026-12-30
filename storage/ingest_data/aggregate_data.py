@@ -123,14 +123,10 @@ def aggregate_records(
     settings = settings or get_settings()
     with staged_store(settings) as staged:
         written = ingest_batch(records, staged)
-        from storage.ingest_data.ingest_data import validate_existing_store
-
-        published = validate_existing_store(staged)
-        touched = {r["partition_id"] for r in written}
     if delete_sources:
         for record in records:
             Path(record["file_path"]).unlink()
-    return [r for r in published if r["partition_id"] in touched]
+    return written
 
 
 def _clear_metadata_atomically(path: Path) -> None:

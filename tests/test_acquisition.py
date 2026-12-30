@@ -19,8 +19,8 @@ from polaris.services.acquisition import acquire, plan_download
 from polaris.services.job_service import job_service
 from polaris.services.query_log import append_query_log
 from polaris.services.query_monitor import apply_plan, propose
-from storage.ingest_data.incremental import support_index
-from storage.ingest_data.product_partitions import _read_jsonl
+from tests.catalog_fixtures import read_datasets, read_products, read_support
+from storage.ingest_data.downloaded_manifest import _read_jsonl
 from storage.limits import storage_budget, storage_bytes
 from storage.query_data.executor import execute_query
 
@@ -99,9 +99,60 @@ def test_approve_decline_estimate_and_extend_policy(service):
     assert finer["status"] == "completed", finer
     assert finer["result"]["groups"][0]["data"]["values"] == [1, 1]
     assert len(cds.calls) == 2
-    assert len(_read_jsonl(settings.query_log)) == 4
-    variable = _read_jsonl(settings.datasets_catalog)[0]["variables"]["2m_temperature"]
+    assert [entry["accepted"] for entry in _read_jsonl(settings.query_log)] == [True] * 4
+    variable = read_datasets(settings)[0]["variables"]["2m_temperature"]
     assert variable["levels"] == levels((1, "day"), (1, "source"))
+
+
+def test_rejected_queries_logged_once_and_scored_when_plannable(service, monkeypatch):
+    client, settings, _ = service
+    q = remote_query()
+    headers = {"X-Polaris-Client": "cli"}
+    for data in (
+        dict(query=q, outputs=[]),  # rejected by the API schema
+        dict(query=dict(q, function="unknown"), outputs=["netcdf"]),
+        dict(query=q, outputs=["invalid"]),
+    ):
+        assert client.post("/api/v1/jobs", headers=headers, json=data).status_code == 422
+    monkeypatch.setattr(job_service, "max_active_jobs", 0)
+    assert client.post("/api/v1/jobs", headers=headers, json=dict(query=q, outputs=["netcdf"])).status_code == 429
+    entries = _read_jsonl(settings.query_log)
+    assert len({row["job_id"] for row in entries}) == len(entries) == 4
+    for row in entries:
+        assert row["accepted"] is False
+        assert (row["client"], row["owner"]) == ("cli", "anonymous")
+        assert row["query"]["variable"] == q["variable"]
+    now = datetime.fromisoformat(entries[0]["submitted_at"])
+    plan = propose(settings, now=now)
+    assert plan["queries"] == 4 and plan["ignored"] == 1
+    assert plan["download"][0]["score"] == 3
+    monkeypatch.setenv("POLARIS_MAX_PLANNING_CELLS", "1")
+    limited = propose(settings, now=now)
+    assert limited["queries"] == limited["ignored"] == 4
+
+
+def test_monitor_counts_local_demand_without_proposing_remote_data(service, monkeypatch):
+    from polaris.services import query_monitor
+
+    client, settings, _ = service
+    q = remote_query(time_end="2020-01-02")
+    acquire(remote_query(), plan_download(remote_query(), settings), settings)
+    monkeypatch.setattr(job_service, "max_active_jobs", 0)
+    body = dict(query=q, outputs=["netcdf"])
+    for _ in range(2):
+        assert client.post("/api/v1/jobs", json=dict(body, local_only=True)).status_code == 429
+    now = datetime.fromisoformat(_read_jsonl(settings.query_log)[0]["submitted_at"])
+    planner = Mock(wraps=query_monitor._bounded_plan)
+    monkeypatch.setattr(query_monitor, "_bounded_plan", planner)
+    plan = propose(settings, now=now)
+    assert planner.call_count == 1 and plan["queries"] == 2
+    assert not plan["download"]
+    assert any(item["score"] == 2 for item in plan["retain"])
+
+    assert client.post("/api/v1/jobs", json=body).status_code == 429
+    plan = propose(settings, now=now)
+    assert planner.call_count == 2 and plan["queries"] == 3
+    assert plan["download"][0]["score"] == 1
 
 
 def test_failed_acquisition_reuses_verified_shard_and_replans(service):
@@ -145,7 +196,7 @@ def test_monitor_weights_all_history_and_retires_only_approved_levels(tmp_path):
     for dataset in ["a", "b"]:
         batch(settings, tmp_path / dataset, DATES, 2, policy, dataset=dataset)
     before = products(settings)
-    original = _read_jsonl(support_index(settings))
+    original = read_support(settings)
     now = datetime.now(timezone.utc)
     log(settings, query(time_unit="Day"), now-timedelta(days=90))
     log(settings, query(), now)
@@ -168,11 +219,11 @@ def test_monitor_weights_all_history_and_retires_only_approved_levels(tmp_path):
     apply_plan(json.loads(json.dumps(plan)), plan["id"], settings)
     after = products(settings)
     assert before.keys() - after.keys() == set(plan["remove"][0]["partitions"])
-    support = _read_jsonl(support_index(settings))
+    support = read_support(settings)
     assert [r["revision"] for r in support] == [r["revision"] for r in original]
     assert all(not row["stale"] for row in after.values())
     assert any(r.get("combined") for r in support)
-    row = next(r for r in _read_jsonl(settings.datasets_catalog)
+    row = next(r for r in read_datasets(settings)
                if r["dataset_variant_id"] == plan["remove"][0]["variant"])
     assert plan["remove"][0]["level"] not in row["variables"]["temp"]["levels"]
 
@@ -247,6 +298,7 @@ def test_combined_requires_explicit_contributors_and_native_cadence(service):
 
 
 def test_storage_budget_blocks_transfer_and_staged_publication(service):
+    from storage.catalog_store import open_catalog
     from storage.ingest_data.publication import staged_store
 
     _, settings, cds = service
@@ -259,9 +311,9 @@ def test_storage_budget_blocks_transfer_and_staged_publication(service):
     assert not cds.calls
     with pytest.raises(ValueError, match="before publication"):
         with staged_store(settings) as staged:
-            staged.product_index.parent.mkdir(exist_ok=True, parents=True)
-            staged.product_index.write_text("{}")
-    assert not settings.product_index.exists()
+            with open_catalog(staged, write=True):
+                pass
+    assert not settings.catalog_db.exists()
 
 
 def test_review_reports_expanded_provider_scope_and_uses_variable_policy(service):
@@ -299,7 +351,7 @@ def test_verified_payload_overrun_stops_next_shard_and_retry_reuses_file(service
     assert len(cds.calls) == 1
     assert _read_jsonl(settings.products_dir.parent / "transfers.jsonl")[0]["bytes"] == 250_000
     assert len(_read_jsonl(settings.downloaded_data_)) == 1
-    assert not _read_jsonl(settings.product_index)
+    assert not read_products(settings)
     monkeypatch.setattr(executor, "run", original)
     retry = plan_download(q, settings)
     assert retry["limits"]["download_limit_bytes"] == 200_000
@@ -473,13 +525,13 @@ def seed_regional_era(settings, root, *, west=10., hours=DATES, unit="day"):
 def test_acquire_against_regional_stage_one_grid(service, tmp_path):
     client, settings, cds = service
     seed_regional_era(settings, tmp_path)
-    grid = _read_jsonl(support_index(settings))[0]["grid_id"]
+    grid = read_support(settings)[0]["grid_id"]
     job = submit(client, remote_query(time_unit="Hour"))
     assert job["proposal"]["requests"][0]["grid_id"] == grid
     done = decide(client, job, "download")
     assert done["status"] == "completed", done
     assert done["result"]["groups"][0]["data"]["values"] == [1] * 24
-    assert {r["grid_id"] for r in _read_jsonl(settings.product_index)} == {grid}
+    assert {r["grid_id"] for r in read_products(settings)} == {grid}
     assert len(cds.calls) == 1
     other = remote_query(region=dict(west=11, east=12, south=20, north=20.25))
     review = plan_download(other, settings)
@@ -569,7 +621,7 @@ def test_monitor_charges_shared_transfer_once_and_unions_retention_levels(servic
     assert plan["requests"][0]["storage_bytes"] > plan_download(remote_query(), settings)["storage_bytes"]
     apply_plan(plan, plan["id"], settings)
     assert len(cds.calls) == 1
-    assert {r["temporal_resolution"] for r in _read_jsonl(settings.product_index)} == {"Day", "Source"}
+    assert {r["temporal_resolution"] for r in read_products(settings)} == {"Day", "Source"}
     assert not propose(settings)["download"]
 
 
@@ -688,7 +740,7 @@ def test_provider_reuses_full_grid_registered_by_another_variable(service, tmp_p
 
     _, settings, cds = service
     seed_regional_era(settings, tmp_path)
-    grid = _read_jsonl(support_index(settings))[0]["grid_id"]
+    grid = read_support(settings)[0]["grid_id"]
     with xr.open_dataset(settings.grids_dir / f"{grid}.nc") as data:
         assert (data.sizes["y"], data.sizes["x"]) == (721, 1440)
     proposal = plan_download(remote_query(variable="surface_pressure"), settings)

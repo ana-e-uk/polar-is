@@ -17,6 +17,8 @@ from api.interface.app import (
 )
 from polaris.config import get_settings
 from polaris.services.job_service import job_service
+from storage.catalog_store import open_catalog
+from tests.catalog_fixtures import seed_catalog
 
 
 GRID_ID = "0123456789abcdef0123456789abcdef"
@@ -33,11 +35,9 @@ def _settings(tmp_path):
     settings = replace(
         get_settings(),
         grids_dir=tmp_path / "catalogs" / "grids",
-        grids_catalog=tmp_path / "catalogs" / "grids.jsonl",
-        datasets_catalog=tmp_path / "catalogs" / "datasets.jsonl",
         bucket_lookup_dir=tmp_path / "bucket_lookup",
         products_dir=tmp_path / "products",
-        product_index=tmp_path / "metadata.jsonl",
+        catalog_db=tmp_path / "catalog.sqlite",
         _query_results=tmp_path / "results",
         query_log=tmp_path / "query_log.jsonl",
     )
@@ -58,28 +58,15 @@ def _settings(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(item) + "\n" for item in records))
 
-    write_jsonl(
-        settings.grids_catalog,
-        [{
-            "grid_id": GRID_ID,
-            "grid_type": "rectilinear",
-            "shape_y": 1,
-            "shape_x": 1,
-            "relative_path": f"catalogs/grids/{GRID_ID}.nc",
-        }],
-    )
-    write_jsonl(
-        settings.datasets_catalog,
-        [{
-            "dataset_variant_id": VARIANT_ID,
-            "repository": "noaancei",
-            "dataset": "emsst",
-            "additional_parameters": {},
-            "variables": {"sea_surface_temperature": {
-                "units": "K", "source_temporal_resolution": "1D"
-            }},
-        }],
-    )
+    dataset = {
+        "dataset_variant_id": VARIANT_ID,
+        "repository": "noaancei",
+        "dataset": "emsst",
+        "additional_parameters": {},
+        "variables": {"sea_surface_temperature": {
+            "units": "K", "source_temporal_resolution": "1D"
+        }},
+    }
     write_jsonl(
         settings.bucket_lookup_dir / f"{GRID_ID}.jsonl",
         [{
@@ -118,24 +105,22 @@ def _settings(tmp_path):
     product_path = tmp_path / relative_path
     product_path.parent.mkdir(parents=True)
     product.to_netcdf(product_path)
-    write_jsonl(
-        settings.product_index,
-        [{
-            "partition_id": PARTITION_ID,
-            "dataset_variant_id": VARIANT_ID,
-            "variable": "sea_surface_temperature",
-            "grid_id": GRID_ID,
-            "temporal_resolution": "Day",
-            "coarseness_factor": 1,
-            "time_start": "2020-01-01T00:00:00",
-            "time_end": "2020-01-02T00:00:00",
-            "grid_y_start": 0,
-            "grid_y_stop": 1,
-            "grid_x_start": 0,
-            "grid_x_stop": 1,
-            "relative_path": relative_path,
-        }],
-    )
+    records = [{
+        "partition_id": PARTITION_ID,
+        "dataset_variant_id": VARIANT_ID,
+        "variable": "sea_surface_temperature",
+        "grid_id": GRID_ID,
+        "temporal_resolution": "Day",
+        "coarseness_factor": 1,
+        "time_start": "2020-01-01T00:00:00",
+        "time_end": "2020-01-02T00:00:00",
+        "grid_y_start": 0,
+        "grid_y_stop": 1,
+        "grid_x_start": 0,
+        "grid_x_stop": 1,
+        "relative_path": relative_path,
+    }]
+    seed_catalog(settings, dataset, records)
     return settings
 
 
@@ -235,6 +220,7 @@ def test_catalog_and_timeseries_query_boundary(tmp_path):
         assert body["function"] == "timeseries"
         assert len(body["groups"]) == 1
         group = body["groups"][0]
+        assert group["citations"] == [settings.name_docs["noaancei"]["emsst"]["citation"]]
         assert group["grid"]["resolution"] == [0.25]
         assert group["coarseness_factor"] == 1
         assert group["data"] == {
@@ -257,15 +243,9 @@ def test_catalog_and_timeseries_query_boundary(tmp_path):
 
 def test_source_product_api_estimate_uses_native_cadence(tmp_path):
     settings = _settings(tmp_path)
-    records = [
-        json.loads(line)
-        for line in settings.product_index.read_text().splitlines()
-        if line.strip()
-    ]
-    records[0]["temporal_resolution"] = "Source"
-    settings.product_index.write_text(
-        "".join(json.dumps(record) + "\n" for record in records)
-    )
+    with open_catalog(settings, write=True) as catalog:
+        row, = catalog.products()
+        catalog.save_product(dict(row, temporal_resolution="Source"))
     app.dependency_overrides[api_settings] = lambda: settings
     job_service.clear()
     try:
@@ -512,7 +492,9 @@ def test_access_mode_must_be_explicit(monkeypatch):
 def test_preflight_rejects_oversized_query_before_enqueue(
     tmp_path, monkeypatch
 ):
-    settings = _settings(tmp_path)
+    # Exercise configured grid estimates before any local grid is registered.
+    settings = replace(get_settings(), products_dir=tmp_path / "products",
+                       catalog_db=tmp_path / "catalog.sqlite", query_log=tmp_path / "query_log.jsonl")
     app.dependency_overrides[api_settings] = lambda: settings
     monkeypatch.setenv("POLARIS_ACCESS_MODE", "anonymous")
     monkeypatch.setenv("POLARIS_MAX_SPATIAL_CELLS", "10")
@@ -526,7 +508,9 @@ def test_preflight_rejects_oversized_query_before_enqueue(
         assert "Estimated spatial cells" in response.json()["detail"]
         assert job_service.status()["running_jobs"] == 0
         assert job_service.status()["queued_jobs"] == 0
-        assert not settings.query_log.exists()
+        record = json.loads(settings.query_log.read_text())
+        assert record["accepted"] is False
+        assert record["query"]["variable"] == _query()["variable"]
     finally:
         app.dependency_overrides.clear()
         job_service.clear()
@@ -546,7 +530,9 @@ def test_full_global_queue_returns_friendly_response(tmp_path, monkeypatch):
         assert response.status_code == 429
         assert response.json()["detail"] == "Polar-is is busy; try again shortly"
         assert response.headers["retry-after"] == "5"
-        assert not settings.query_log.exists()
+        record = json.loads(settings.query_log.read_text())
+        assert record["accepted"] is False
+        assert record["query"]["dataset"] == _query()["dataset"]
     finally:
         job_service.max_active_jobs = previous_capacity
         app.dependency_overrides.clear()
@@ -617,3 +603,76 @@ def test_catalog_offers_physical_variants_before_a_combined_product_exists(tmp_p
         q = query(repository="polaris", dataset="combined", time_unit="Day",
                   additional_parameters=parameters)
         assert normalize_query(q, settings).additional_parameters == parameters
+
+
+def test_all_local_datasets_include_continuation_and_combined_results(tmp_path, monkeypatch):
+    from test_access import DATES, combined_settings, query
+    from test_ingestion_v1 import batch, levels
+
+    settings = combined_settings(tmp_path)
+    for name, value in (("a", 2), ("b", 6)):
+        # Daily values are available through support, even without a completed year.
+        batch(settings, tmp_path / name, DATES, value, levels((1, "year")), dataset=name)
+    monkeypatch.setitem(app.dependency_overrides, api_settings, lambda: settings)
+    monkeypatch.setattr("polaris.services.query_service.proposal_for",
+                        lambda *_: pytest.fail("broad search tried to acquire data"))
+    client = TestClient(app)
+    body = dict(query=query(repository=None, dataset=None, time_unit="Day", time_end="2020-01-02"),
+                outputs=["plot-json", "netcdf"], local_only=True)
+    try:
+        candidates = client.post("/api/v1/matches", json=body).json()
+        assert {item["dataset"] for item in candidates} == {"a", "b", "combined"}
+        hourly = dict(body, query=dict(body["query"], time_unit="Hour"))
+        assert {m["dataset"] for m in client.post("/api/v1/matches", json=hourly).json()} == {"a", "b"}
+        body["query"]["repository"] = "test"
+        scoped = client.post("/api/v1/matches", json=body).json()
+        assert {item["dataset"] for item in scoped} == {"a", "b"}
+        answers = {}
+        for candidate in candidates:
+            response = client.post("/api/v1/jobs", json=dict(body, query={**body["query"], **candidate}))
+            assert response.status_code == 202, response.json()
+            job = _wait_for_job(client, response.json()["job_id"])
+            assert job["status"] == "completed", job
+            group, = job["result"]["groups"]
+            answers[group["source"]["dataset"]] = group["data"]["values"][0]
+            assert client.get(group["download_url"]).status_code == 200
+        assert answers == pytest.approx({"a": 2, "b": 6, "combined": 4})
+        rows = [json.loads(line) for line in settings.query_log.read_text().splitlines()]
+        assert len(rows) == 3 and all(row["local_only"] is True for row in rows)
+    finally:
+        job_service.clear()
+
+
+def test_all_local_datasets_filter_parameters_and_log_unmatched_search(tmp_path, monkeypatch):
+    from test_access import DATES, query, settings_for_access
+    from test_ingestion_v1 import batch, levels
+
+    settings = settings_for_access(tmp_path)
+    settings.name_docs["test"]["a"]["additional_parameters"] = {
+        "height": ["15m", "30m"], "region": ["east", "west"],
+    }
+    for side in ("east", "west"):
+        batch(settings, tmp_path / side, DATES, 3, levels((1, "day")),
+              parameters={"height": "15m", "region": side})
+    monkeypatch.setitem(app.dependency_overrides, api_settings, lambda: settings)
+    client = TestClient(app)
+    params = {"height": "15m"}
+    body = dict(query=query(dataset=None, time_unit="Day", additional_parameters=params),
+                outputs=["netcdf"])
+    assert len(client.post("/api/v1/matches", json=body).json()) == 2
+    params["region"] = "east"
+    only, = client.post("/api/v1/matches", json=body).json()
+    assert only["additional_parameters"] == {"height": "15m", "region": "east"}
+    params["height"] = "30m"
+    assert client.post("/api/v1/matches", json=body).json() == []
+    rejected = json.loads(settings.query_log.read_text())
+    assert rejected["accepted"] is False
+    assert rejected["local_only"] is True
+    assert rejected["query"]["additional_parameters"] == params
+
+    body["query"]["time_start"] = "2099-01-01"
+    invalid = client.post("/api/v1/matches", json=body)
+    assert invalid.status_code == 422
+    assert "time_start" in invalid.json()["detail"]
+    rows = [json.loads(line) for line in settings.query_log.read_text().splitlines()]
+    assert len(rows) == 2 and rows[-1]["accepted"] is False and rows[-1]["local_only"]

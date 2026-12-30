@@ -20,7 +20,8 @@ from storage.ingest_data.get_remote_data.get_remote_data import (
 from storage.ingest_data.combine_data import dataset_key
 from storage.ingest_data.incremental import combination_parameters
 from storage.ingest_data.ingest_data import _ingestion_lock, _ingest_data_unlocked
-from storage.ingest_data.product_partitions import _read_jsonl, dataset_variant_identity
+from storage.catalog_store import open_catalog
+from storage.ingest_data.product_partitions import dataset_variant_identity
 from storage.ingest_data.publication import store_snapshot
 from storage.ingest_data.windows import Window
 from storage.limits import storage_budget
@@ -158,9 +159,9 @@ def _policy(q, settings, source, *, combined=False):
         raise ValueError(f"{dataset} does not provide {q.variable}")
     base = dict(repository=repo, dataset=dataset, variable=variable,
                 additional_parameters=source.get("additional_parameters", {}))
-    variant = dataset_variant_identity(base)[0]
-    saved = next((r["variables"].get(q.variable, {}) for r in _read_jsonl(settings.datasets_catalog)
-                  if r["dataset_variant_id"] == variant), {})
+    variant, base["additional_parameters"] = dataset_variant_identity(base)
+    with open_catalog(settings) as catalog:
+        saved = catalog.policy(variant, q.variable)
     native = saved.get("source_temporal_resolution") or definition["temporal_sampling"][0]
     defaults = settings.access.get("aggregation", {}).get(dataset, {})
     aggregation = saved.get("aggregation") or next(

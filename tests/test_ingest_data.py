@@ -7,6 +7,9 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from storage.catalog_store import open_catalog
+from tests.catalog_fixtures import seed_catalog
+
 from storage.ingest_data import ingest_data as driver
 from storage.ingest_data.downloaded_manifest import append_downloaded_record
 
@@ -21,12 +24,10 @@ def _settings(tmp_path: Path):
         downloaded_data_=root / "tmp" / "downloaded" / "downloaded_data.jsonl",
         standardized_data_=root / "tmp" / "standardized" / "standardized_metadata.jsonl",
         catalogs_dir=root / "catalogs",
-        datasets_catalog=root / "catalogs" / "datasets.jsonl",
-        grids_catalog=root / "catalogs" / "grids.jsonl",
         grids_dir=root / "catalogs" / "grids",
         bucket_lookup_dir=root / "bucket_lookup",
         products_dir=root / "products",
-        product_index=root / "metadata.jsonl",
+        catalog_db=root / "catalog.sqlite",
         combined_dataset={
             "enabled": False,
             "repository": "polaris",
@@ -109,57 +110,37 @@ def _write_existing_store(settings, *, create_product: bool) -> Path:
     if create_product:
         product.parent.mkdir(parents=True, exist_ok=True)
         product.write_bytes(b"product")
-    _write_jsonl(
-        settings.product_index,
-        [
-            {
-                "partition_id": partition_id,
-                "series_id": "fixture",
-                "dataset_variant_id": dataset_id,
-                "variable": "2m_temperature",
-                "grid_id": grid_id,
-                "temporal_resolution": "Source",
-                "coarseness_factor": 1,
-                "time_start": "2020-01-01T00:00:00",
-                "time_end": "2020-01-01T01:00:00",
-                "grid_y_start": 0,
-                "grid_y_stop": 2,
-                "grid_x_start": 0,
-                "grid_x_stop": 2,
-                "relative_path": "products/variant/source.nc",
-                "schema_version": 1,
-            }
-        ],
-    )
-    _write_jsonl(
-        settings.datasets_catalog,
-        [
-            {
-                "dataset_variant_id": dataset_id,
-                "repository": "copernicusclimatedatastore",
-                "dataset": "era5_single_level",
-                "additional_parameters": {},
-                "variables": {"2m_temperature": {"units": "K"}},
-                "schema_version": 1,
-            }
-        ],
-    )
+    records = [
+        {
+            "partition_id": partition_id,
+            "series_id": "fixture",
+            "dataset_variant_id": dataset_id,
+            "variable": "2m_temperature",
+            "grid_id": grid_id,
+            "temporal_resolution": "Source",
+            "coarseness_factor": 1,
+            "time_start": "2020-01-01T00:00:00",
+            "time_end": "2020-01-01T01:00:00",
+            "grid_y_start": 0,
+            "grid_y_stop": 2,
+            "grid_x_start": 0,
+            "grid_x_stop": 2,
+            "relative_path": "products/variant/source.nc",
+            "size_bytes": len(b"product"),
+            "schema_version": 1,
+        }
+    ]
+    dataset = {
+        "dataset_variant_id": dataset_id,
+        "repository": "copernicusclimatedatastore",
+        "dataset": "era5_single_level",
+        "additional_parameters": {},
+        "variables": {"2m_temperature": {"units": "K"}},
+        "schema_version": 1,
+    }
     grid = settings.grids_dir / f"{grid_id}.nc"
     grid.parent.mkdir(parents=True, exist_ok=True)
     grid.touch()
-    _write_jsonl(
-        settings.grids_catalog,
-        [
-            {
-                "grid_id": grid_id,
-                "grid_type": "rectilinear",
-                "shape_y": 2,
-                "shape_x": 2,
-                "relative_path": f"catalogs/grids/{grid_id}.nc",
-                "schema_version": 1,
-            }
-        ],
-    )
     _write_jsonl(
         settings.bucket_lookup_dir / f"{grid_id}.jsonl",
         [
@@ -174,28 +155,10 @@ def _write_existing_store(settings, *, create_product: bool) -> Path:
             }
         ],
     )
-    from storage.ingest_data.product_partitions import dataset_variant_identity
-
-    variant = driver._read_jsonl(settings.datasets_catalog)[0]
-    variant["dataset_variant_id"] = dataset_variant_identity(variant)[0]
-    _write_jsonl(settings.datasets_catalog, [variant])
-    row = driver._read_jsonl(settings.product_index)[0]
-    row["dataset_variant_id"] = variant["dataset_variant_id"]
-    _write_jsonl(settings.product_index, [row])
     support = settings.products_dir.parent / "support" / "fixture.nc"
     support.parent.mkdir(exist_ok=True)
     support.touch()
-    _write_jsonl(
-        driver.support_index(settings),
-        [
-            dict(
-                variant,
-                series_id="fixture",
-                grid_id=grid_id,
-                relative_path="support/fixture.nc",
-            )
-        ],
-    )
+    seed_catalog(settings, dataset, records, support="support/fixture.nc")
     return product
 
 
@@ -409,31 +372,32 @@ def test_prep_storage_rejects_nonempty_standardized_metadata(tmp_path):
 def test_prep_storage_rejects_catalog_without_product_index(tmp_path):
     settings = _settings(tmp_path)
     driver.prep_storage(settings)
-    _write_jsonl(settings.datasets_catalog, [{"orphan": True}])
+    _write_jsonl(settings.catalogs_dir / "datasets.jsonl", [{"orphan": True}])
 
     with pytest.raises(driver.IngestionStateError, match="without a nonempty"):
         driver.prep_storage(settings)
 
 
-def test_prep_storage_rejects_missing_existing_product(tmp_path):
+def test_maintenance_rejects_missing_existing_product(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     driver.prep_storage(settings)
     _write_existing_store(settings, create_product=False)
 
+    driver.prep_storage(settings)
+    monkeypatch.setattr(driver, "get_settings", lambda: settings)
     with pytest.raises(driver.IngestionStateError, match="missing products"):
-        driver.prep_storage(settings)
+        driver.main(["--validate-store"])
 
 
-def test_prep_storage_rejects_invalid_existing_index_schema(tmp_path):
+def test_maintenance_rejects_invalid_existing_index_schema(tmp_path):
     settings = _settings(tmp_path)
     driver.prep_storage(settings)
     _write_existing_store(settings, create_product=True)
-    record = driver._read_jsonl(settings.product_index)[0]
-    record.pop("temporal_resolution")
-    _write_jsonl(settings.product_index, [record])
+    with open_catalog(settings, write=True) as catalog:
+        catalog.db.execute("UPDATE levels SET temporal_resolution=''")
 
     with pytest.raises(driver.IngestionStateError, match="Invalid existing"):
-        driver.prep_storage(settings)
+        driver.validate_existing_store(settings)
 
 
 def test_ingestion_lock_blocks_another_driver(tmp_path):

@@ -8,9 +8,13 @@ import pytest
 import xarray as xr
 
 from polaris.config import get_settings
+from tests.catalog_fixtures import read_datasets
 from storage.grid_topology import CARRA_DOMAINS
 from storage.ingest_data import ingest_data as driver
+from storage.ingest_data.incremental import combination_parameters
+from storage.ingest_data.product_partitions import dataset_variant_identity
 from storage.ingest_data.standardize import prepare_source, standardize
+from storage.query_data.executor import execute_query
 
 CDS = "copernicusclimatedatastore"
 
@@ -47,7 +51,7 @@ def test_local_fields_sharing_one_file_can_have_separate_policies(tmp_path, monk
 
 def test_pressure_fields_are_independent_and_only_selected_data_is_written(tmp_path, monkeypatch):
     settings = isolated_store(tmp_path, monkeypatch)
-    assert settings.product_index == tmp_path / "data" / "metadata.jsonl"
+    assert settings.catalog_db == tmp_path / "data" / "catalog.sqlite"
     assert settings.combined_dataset["cache_dir"] == tmp_path / "data" / "regridding"
     path = tmp_path / "carra.nc"
     levels = [10, 20, 30, 50, 70]
@@ -78,7 +82,7 @@ def test_pressure_fields_are_independent_and_only_selected_data_is_written(tmp_p
                                 downloaded_manifest=manifest)
     assert result["input_records"] == 15
     assert result["input_bytes"] == path.stat().st_size
-    catalog = {r["dataset_variant_id"]: r for r in driver._read_jsonl(settings.datasets_catalog)}
+    catalog = {r["dataset_variant_id"]: r for r in read_datasets(settings)}
     assert len(catalog) == 5
     stored = driver.validate_existing_store(settings)
     assert len(stored) == 15
@@ -92,6 +96,44 @@ def test_pressure_fields_are_independent_and_only_selected_data_is_written(tmp_p
             assert set(ds.data_vars) == {name}
             assert "pressure_level" not in ds.dims
             np.testing.assert_array_equal(ds[name], level + delta)
+
+
+def test_equivalent_pressure_selectors_share_one_continuation_and_query(tmp_path, monkeypatch):
+    settings = isolated_store(tmp_path, monkeypatch)
+    monkeypatch.setitem(CARRA_DOMAINS, "east", (2, 2))
+    base = dict(repository=CDS, dataset="carra_pressure_level", variable="t",
+                temporal_resolution="3H", spatial_resolution=2.5)
+    policy = tmp_path / "manage.json"
+    policy.write_text(json.dumps(dict(
+        base, additional_parameters={"region": "east", "pressure_level": "70"},
+        aggregation="average", levels=[{"space": "source", "time": "source"}],
+    )))
+    manifest = tmp_path / "local.jsonl"
+    for day, pressure in enumerate((70, 70.0), 1):
+        path = tmp_path / f"day-{day}.nc"
+        xr.Dataset(
+            {"t": (("time", "pressure_level", "latitude", "longitude"),
+                   np.full((8, 1, 2, 2), 270. + day), {"units": "K"})},
+            coords={"time": pd.date_range(f"2025-01-{day:02d}", periods=8, freq="3h"),
+                    "pressure_level": ("pressure_level", [7000], {"units": "Pa"}),
+                    "latitude": [70., 71.], "longitude": [10., 11.]},
+        ).to_netcdf(path)
+        row = dict(base, file_paths=[str(path)],
+                   additional_parameters={"region": "east", "pressure_level": pressure})
+        manifest.write_text(json.dumps(row) + "\n")
+        driver.ingest_data(settings=settings, data_to_manage=policy, downloaded_manifest=manifest)
+    variant, = read_datasets(settings)
+    assert len(driver.validate_existing_store(settings)) == 1
+    for pressure in (70, 70.0, "70", "70.0"):
+        query = dict(repository=CDS, dataset=base["dataset"], variable="temperature",
+                     additional_parameters={"region": "east", "pressure_level": pressure},
+                     time_start="2025-01-01", time_end="2025-01-02", time_unit="Source",
+                     coarseness_factor=1, region=dict(west=9, east=12, south=69, north=72),
+                     function="timeseries", aggregation_method="mean")
+        assert dataset_variant_identity(query)[0] == variant["dataset_variant_id"]
+        assert json.dumps(combination_parameters(query)) == '{"pressure_level": 70}'
+        result, = execute_query(query, settings).groups
+        np.testing.assert_allclose(result.data.temperature, np.repeat([271., 272.], 8))
 
 
 @pytest.mark.parametrize("units", ["degree_Celsius", "Celsius", "degC", "°C", "C"])

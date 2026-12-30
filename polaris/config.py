@@ -23,12 +23,10 @@ class Settings:
     standardized_data_: Path
     query_log: Path
     catalogs_dir: Path
-    datasets_catalog: Path
-    grids_catalog: Path
     grids_dir: Path
     bucket_lookup_dir: Path
     products_dir: Path
-    product_index: Path
+    catalog_db: Path
     combined_dataset: dict
     # shared geographic lookup grid
     container_grid: dict
@@ -82,12 +80,10 @@ def get_settings() -> Settings:
         standardized_data_=PROJECT_ROOT / raw["standardized_data"],
         query_log=PROJECT_ROOT / raw["query_log"],
         catalogs_dir=PROJECT_ROOT / raw["catalogs_dir"],
-        datasets_catalog=PROJECT_ROOT / raw["datasets_catalog"],
-        grids_catalog=PROJECT_ROOT / raw["grids_catalog"],
         grids_dir=PROJECT_ROOT / raw["grids_dir"],
         bucket_lookup_dir=PROJECT_ROOT / raw["bucket_lookup_dir"],
         products_dir=PROJECT_ROOT / raw["products_dir"],
-        product_index=PROJECT_ROOT / raw["product_index"],
+        catalog_db=PROJECT_ROOT / raw["catalog_db"],
         combined_dataset={
             **raw.get("combined_dataset", {}),
             "cache_dir": PROJECT_ROOT

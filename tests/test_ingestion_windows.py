@@ -7,10 +7,10 @@ import xarray as xr
 from test_ingest_data import _write_jsonl
 from test_ingestion_v1 import levels, products, read_product, settings_for
 
+from tests.catalog_fixtures import read_support
 from storage.hierarchy import spatial_coverage_percent
-from storage.ingest_data.incremental import support_index
 from storage.ingest_data.ingest_data import ingest_data
-from storage.ingest_data.product_partitions import _read_jsonl
+from storage.ingest_data.downloaded_manifest import _read_jsonl
 
 
 def crop(tmp_path, tag, bounds, dates, *, policy=None, delta=0, dataset="a"):
@@ -80,7 +80,7 @@ def test_shifted_windows_with_shared_samples_and_new_dates(tmp_path, single_batc
         expected = field.reshape(4, 2, 6, 2).sum(axis=(1, 3)) * 24
         np.testing.assert_allclose(mosaic(settings, "Day", date), expected)
     assert ingest(settings, tmp_path, first, second)["new_partitions"] == 0
-    for row in _read_jsonl(support_index(settings)):
+    for row in read_support(settings):
         assert len(row["observations"]) <= 24
         assert "block_path" not in row
 
@@ -104,7 +104,7 @@ def test_partial_overlap_adds_new_cells_without_replacing_estimates(tmp_path):
     expected = native.reshape(4, 2, 6, 2).sum(axis=(1, 3)) * 24
     np.testing.assert_allclose(mosaic(settings, "Day", dates[0]), expected)
     assert not list(settings.products_dir.parent.rglob("*.npy"))
-    for row in _read_jsonl(support_index(settings)):
+    for row in read_support(settings):
         assert isinstance(row["observations"], list)
         assert "pending_time" not in read_product(settings, row).dims
 
@@ -243,7 +243,7 @@ def test_pending_hours_require_per_cell_completion_and_keep_latest_overlap(tmp_p
     product = read_product(settings, products(settings)[row["partition_id"]])
     np.testing.assert_allclose(product.polaris_sum[0], [[13, 24], [301, 312]])
     assert (product.polaris_count == 24).all()
-    support = read_product(settings, _read_jsonl(support_index(settings))[0])
+    support = read_product(settings, read_support(settings)[0])
     assert "pending_time" not in support.dims
 
 
@@ -257,7 +257,7 @@ def test_finer_downloads_do_not_recombine_or_split_existing_days(tmp_path, monke
                       policy=levels((1, "day"), (4, "day")), dataset=dataset)
         ingest(settings, tmp_path, record)
     before = products(settings)
-    support = [r for r in _read_jsonl(support_index(settings)) if r.get("combined")]
+    support = [r for r in read_support(settings) if r.get("combined")]
     assert support
     monkeypatch.setattr(combine, "_combine_day", lambda *args: pytest.fail("recombined"))
     for i in (0, 1):
@@ -266,7 +266,7 @@ def test_finer_downloads_do_not_recombine_or_split_existing_days(tmp_path, monke
         ingest(settings, tmp_path, fine)
     after = products(settings)
     assert {k: after[k] for k in before} == before
-    assert [r for r in _read_jsonl(support_index(settings)) if r.get("combined")] == support
+    assert [r for r in read_support(settings) if r.get("combined")] == support
     hourly = [r for k, r in after.items() if k not in before]
     assert len(hourly) == 2
     assert all(r["temporal_resolution"] == "Source" for r in hourly)

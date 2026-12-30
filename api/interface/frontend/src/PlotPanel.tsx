@@ -1,7 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { Data, Layout } from "plotly.js";
 import { loadCoastlines, type CoastlineCoordinates } from "./geoTopology";
-import { datasetName, fallbackTitle, repositoryName, spatialResolutionTitle, variableTitle } from "./titles";
+import { fallbackTitle, repositoryName, sourceName, spatialResolutionTitle, variableTitle } from "./titles";
 import type { Catalog, PlotLayout, PlotSnapshot, QueryForm, QueryResult, ResultGroup } from "./types";
 
 type Props = {
@@ -41,12 +41,6 @@ const isAreaGroup = (group: ResultGroup) =>
 const isProjectedGroup = (group: ResultGroup) =>
   group.grid?.type === "projected"
   || group.grid_mapping?.grid_mapping_name === "lambert_conformal_conic";
-
-function sourceName(group: ResultGroup, catalog: Catalog): string {
-  const details = Object.values(group.source.additional_parameters).join(", ");
-  const dataset = datasetName(catalog, group.source.repository, group.source.dataset);
-  return `${dataset}${details ? ` · ${details}` : ""}`;
-}
 
 function selectedDataset(group: ResultGroup, catalog: Catalog) {
   return catalog.repositories
@@ -396,9 +390,29 @@ function coordinateLabel(value: number, positive: string, negative: string): str
 }
 
 function plotMetadata(group: ResultGroup, query: QueryForm, catalog: Catalog): string {
-  const resolution = spatialResolutionTitle(catalog, selectedDataset(group, catalog), group.coarseness_factor);
+  const resolution = spatialResolutionTitle(catalog, query.dataset ? selectedDataset(group, catalog) : undefined, group.coarseness_factor);
   const region = `${coordinateLabel(query.region.south, "N", "S")}–${coordinateLabel(query.region.north, "N", "S")}, ${coordinateLabel(query.region.west, "E", "W")}–${coordinateLabel(query.region.east, "E", "W")}`;
   return `${fallbackTitle(query.function)} · ${resolution} · ${query.time_unit} · ${query.time_start}–${query.time_end} · ${region}`;
+}
+
+// Plotly's responsive option listens to the window, but the sidebar also changes the plot size.
+function fitPanel(element: HTMLDivElement, Plotly: typeof import("./plotly").default, layout: Partial<Layout>) {
+  const x = layout.xaxis?.range?.slice();
+  const y = layout.yaxis?.range?.slice();
+  let width = element.clientWidth;
+  let height = element.clientHeight;
+  const observer = new ResizeObserver(() => {
+    if (width === element.clientWidth && height === element.clientHeight) return;
+    width = element.clientWidth;
+    height = element.clientHeight;
+    if (width && height) void Plotly.relayout(element, {
+      autosize: true,
+      ...(x ? { "xaxis.range": [x[0], x[1]] } : { "xaxis.autorange": true }),
+      ...(y ? { "yaxis.range": [y[0], y[1]] } : { "yaxis.autorange": true }),
+    });
+  });
+  observer.observe(element);
+  return observer;
 }
 
 function PinIcon({ filled = false }: { filled?: boolean }) {
@@ -426,6 +440,7 @@ function SpatialPlot({ group, catalog, range, snapshot, pinned, onPin, onUnpin }
   useEffect(() => {
     if (!plotRef.current) return;
     let disposed = false;
+    let observer: ResizeObserver | undefined;
     let plotly: typeof import("./plotly").default | null = null;
     const element = plotRef.current;
     const data = group.data;
@@ -511,14 +526,15 @@ function SpatialPlot({ group, catalog, range, snapshot, pinned, onPin, onUnpin }
       } else if (coastlines && longitudeRange && latitudeRange) {
         traces.push(clippedCoastlineTrace(coastlines, longitudeRange, latitudeRange));
       }
+      observer = fitPanel(element, Plotly, layout);
       void Plotly.react(element, traces, layout, {
-        responsive: true,
         displaylogo: false,
         topojsonURL: `${import.meta.env.BASE_URL}topojson/`,
       }).catch(showPlotError);
     });
     return () => {
       disposed = true;
+      observer?.disconnect();
       if (plotly) plotly.purge(element);
     };
   }, [catalog, group, projected, range.maximum, range.minimum]);
@@ -543,6 +559,7 @@ function TimePlot({ result, catalog, snapshot, pinned, onPin, onUnpin }: { resul
   useEffect(() => {
     if (!plotRef.current) return;
     let disposed = false;
+    let observer: ResizeObserver | undefined;
     let plotly: typeof import("./plotly").default | null = null;
     const element = plotRef.current;
     const groups = result.groups;
@@ -586,10 +603,12 @@ function TimePlot({ result, catalog, snapshot, pinned, onPin, onUnpin }: { resul
     void import("./plotly").then(({ default: Plotly }) => {
       if (disposed) return;
       plotly = Plotly;
-      Plotly.react(element, traces, layout, { responsive: true, displaylogo: false });
+      observer = fitPanel(element, Plotly, layout);
+      void Plotly.react(element, traces, layout, { displaylogo: false });
     });
     return () => {
       disposed = true;
+      observer?.disconnect();
       if (plotly) plotly.purge(element);
     };
   }, [catalog, result]);
@@ -609,17 +628,31 @@ function TimePlot({ result, catalog, snapshot, pinned, onPin, onUnpin }: { resul
   );
 }
 
-function valueRange(groups: ResultGroup[], group: ResultGroup): ValueRange {
-  const values = groups
-    .filter((candidate) => candidate.units === group.units)
-    .flatMap((candidate) => {
-      const data = candidate.data;
-      if (data.kind !== "heatmap" && data.kind !== "find-area") return [];
-      return data.values.flat().filter((value): value is number => value !== null);
-    });
-  const extent = numericExtent(values);
-  if (!extent) return { minimum: 0, maximum: 1 };
-  return { minimum: extent[0], maximum: extent[1] };
+function valueRange({ data }: ResultGroup): ValueRange | undefined {
+  if (data.kind !== "heatmap" && data.kind !== "find-area") return;
+  let minimum = Infinity, maximum = -Infinity;
+  for (const row of data.kind === "heatmap" ? data.values : [data.values]) {
+    for (const value of row) {
+      if (value === null) continue;
+      minimum = Math.min(minimum, value);
+      maximum = Math.max(maximum, value);
+    }
+  }
+  return minimum <= maximum ? { minimum, maximum } : undefined;
+}
+
+function rangesByUnit(plots: PlotSnapshot[]) {
+  const ranges = new Map<string, ValueRange>();
+  for (const { result, colorRange } of plots) {
+    const units = result.groups[0].units;
+    if (!units || !colorRange) continue;
+    const previous = ranges.get(units);
+    ranges.set(units, previous ? {
+      minimum: Math.min(previous.minimum, colorRange.minimum),
+      maximum: Math.max(previous.maximum, colorRange.maximum),
+    } : colorRange);
+  }
+  return ranges;
 }
 
 function snapshotsForResult(result: QueryResult, query: QueryForm): PlotSnapshot[] {
@@ -630,17 +663,21 @@ function snapshotsForResult(result: QueryResult, query: QueryForm): PlotSnapshot
       id: `${result.query_id}:${group.group_id}`,
       result: { ...result, groups: [group] },
       query,
-      colorRange: valueRange(areaGroups, group),
+      colorRange: valueRange(group),
     }));
   }
   if (result.function === "timeseries" || result.function === "find-time") {
-    return [{ id: `${result.query_id}:time`, result, query }];
+    const units = new Set(result.groups.map((group) => group.units));
+    return [...units].map((unit) => ({
+      id: `${result.query_id}:time:${unit}`, query,
+      result: units.size === 1 ? result : { ...result, groups: result.groups.filter((g) => g.units === unit) },
+    }));
   }
   return [];
 }
 
 export default function PlotPanel({ result, query, loading, catalog, pinnedPlots, layout, useSharedScale, onPin, onUnpin }: Props) {
-  const currentPlots = result && query ? snapshotsForResult(result, query) : [];
+  const currentPlots = useMemo(() => result && query ? snapshotsForResult(result, query) : [], [result, query]);
   const currentIds = new Set(currentPlots.map((plot) => plot.id));
   const plots = [...pinnedPlots.filter((plot) => !currentIds.has(plot.id)), ...currentPlots];
 
@@ -649,18 +686,17 @@ export default function PlotPanel({ result, query, loading, catalog, pinnedPlots
   if (!plots.length && result && !result.groups.length) return <section className="result-panel state-panel"><h2>No matching data</h2><p>Try another region, time interval, or resolution. Review the warnings below for details.</p></section>;
   if (!plots.length && result?.function === "get-data") return <section className="result-panel state-panel"><h2>Data is ready</h2><p>The query returned {result.groups.reduce((sum, group) => sum + (group.data.kind === "get-data" ? group.data.grid_shape[0] * group.data.grid_shape[1] : 0), 0).toLocaleString()} spatial cells. Use the download links below to save the NetCDF results.</p></section>;
 
-  const sharedGroups = plots.flatMap((plot) => plot.result.groups.filter(isAreaGroup));
+  const sharedRanges = useSharedScale ? rangesByUnit(plots) : undefined;
   return (
     <section className="result-panel spatial-result-panel">
       {loading && <div className="plot-loading-banner"><span className="spinner" /> Running the next query…</div>}
-      <div className={`spatial-plot-grid ${layout}`}>
+      <div key={`${layout}:${useSharedScale}`} className={`spatial-plot-grid ${layout}`}>
         {plots.map((snapshot) => {
           const pinned = pinnedPlots.some((plot) => plot.id === snapshot.id);
           const areaGroup = snapshot.result.groups.find(isAreaGroup);
           if (areaGroup) {
-            const range = useSharedScale
-              ? valueRange(sharedGroups, areaGroup)
-              : snapshot.colorRange ?? valueRange(snapshot.result.groups, areaGroup);
+            const range = sharedRanges?.get(areaGroup.units ?? "")
+              ?? snapshot.colorRange ?? { minimum: 0, maximum: 1 };
             return <SpatialPlot key={snapshot.id} group={areaGroup} catalog={catalog} range={range} snapshot={snapshot} pinned={pinned} onPin={onPin} onUnpin={onUnpin} />;
           }
           return <TimePlot key={snapshot.id} result={snapshot.result} catalog={catalog} snapshot={snapshot} pinned={pinned} onPin={onPin} onUnpin={onUnpin} />;

@@ -9,8 +9,8 @@ import pytest
 import xarray as xr
 
 from polaris.services.acquisition import plan_download
+from tests.catalog_fixtures import read_grids, read_products
 from storage.ingest_data.ingest_data import resume_aggregation
-from storage.ingest_data.product_partitions import _read_jsonl
 from storage.query_data.executor import execute_query
 from storage.query_data.query_data import plan_query
 from .local_data import (
@@ -88,12 +88,12 @@ def test_incremental_overlap_recovery_and_replay(tmp_path, era, current_2025):
     first = era.isel(valid_time=slice(34))
     tail = era.isel(valid_time=slice(30, None))
     ingest(s, record(tmp_path / "first.nc", first))
-    before = s.product_index.read_bytes()
+    before = s.catalog_db.read_bytes()
     second = record(tmp_path / "last.nc", tail)
     with patch("storage.ingest_data.incremental.publish_calendar", side_effect=RuntimeError("stop")):
         with pytest.raises(RuntimeError, match="stop"):
             ingest(s, second)
-    assert s.product_index.read_bytes() == before
+    assert s.catalog_db.read_bytes() == before
     resume_aggregation(settings=s)
     for unit, factor in [("Source", 1), ("Day", 1), ("Day", 2)]:
         options = dict(time_end="2025-01-03", time_unit=unit, coarseness_factor=factor)
@@ -211,19 +211,19 @@ def test_controlled_combination_and_local_fallback(tmp_path, era):
     options = dict(repository="polaris", dataset="combined")
     with patch("storage.query_data.fallback.source_days", side_effect=AssertionError):
         check(read(s, **options)["2m_temperature"], reference(era)[:48].mean(0)[None])
-    assert len(_read_jsonl(s.grids_catalog)) == 1
+    assert len(read_grids(s)) == 1
     check(read(s, dataset="a")["2m_temperature"], reference(era)[:24].mean(0)[None])
     s.combined_dataset["enabled"] = False
     for i, name in enumerate(("a", "b")):
         data = era.isel(valid_time=slice(24*i+24, 24*i+48)).assign_coords(valid_time=era.valid_time[24:48])
         ingest(s, dict(record(tmp_path / f"{name}2.nc", data), dataset=name))
     s.combined_dataset["enabled"] = True
-    before = s.product_index.read_bytes()
+    before = s.catalog_db.read_bytes()
     q = dict(**options, time_end="2025-01-02")
     assert plan_download(query(**q), s) is None
     daily = reference(era).reshape(3, 24, 8, 8).mean(1)
     check(read(s, **q)["2m_temperature"], (daily[:-1] + daily[1:]) / 2)
-    assert before == s.product_index.read_bytes()
+    assert before == s.catalog_db.read_bytes()
 
 
 def test_historical_full_calendar_on_small_grid(tmp_path, monkeypatch):
@@ -237,7 +237,7 @@ def test_historical_full_calendar_on_small_grid(tmp_path, monkeypatch):
     del row["levels"]  # Exercise the production default on a complete year.
     ingest(s, dict(row, dataset="era_sample"))
     assert {(p["temporal_resolution"], p["coarseness_factor"])
-            for p in _read_jsonl(s.product_index)} == {
+            for p in read_products(s)} == {
         ("Source", 4), ("Day", 2), ("Month", 1), ("Month", 4),
         ("Year", 2), ("Year", 4),
     }

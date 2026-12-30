@@ -3,8 +3,11 @@ from datetime import datetime
 import json
 
 import pytest
+import xarray as xr
 
 from polaris.config import get_settings
+from storage.catalog_store import open_catalog
+from tests.catalog_fixtures import seed_catalog
 from storage.query_data.query_data import (
     BoundingBox,
     RequestedDataGrid,
@@ -45,28 +48,23 @@ def _write_jsonl(path, records):
 def _settings(tmp_path, records):
     settings = replace(
         get_settings(),
-        product_index=tmp_path / "metadata.jsonl",
-        datasets_catalog=tmp_path / "catalogs" / "datasets.jsonl",
+        products_dir=tmp_path / "products",
+        grids_dir=tmp_path / "grids",
+        catalog_db=tmp_path / "catalog.sqlite",
         bucket_lookup_dir=tmp_path / "bucket_lookup",
     )
-    _write_jsonl(settings.product_index, records)
-    _write_jsonl(
-        settings.datasets_catalog,
-        [
-            {
-                "dataset_variant_id": VARIANT_ID,
-                "repository": "copernicusclimatedatastore",
-                "dataset": "carra_height",
-                "additional_parameters": {"height": "15m", "region": "west"},
-                "variables": {
-                    "sea_surface_temperature": {
-                        "units": "K",
-                        "source_temporal_resolution": "3H",
-                    }
-                },
+    dataset = {
+        "dataset_variant_id": VARIANT_ID,
+        "repository": "copernicusclimatedatastore",
+        "dataset": "carra_height",
+        "additional_parameters": {"height": "15m", "region": "west"},
+        "variables": {
+            "sea_surface_temperature": {
+                "units": "K",
+                "source_temporal_resolution": "3H",
             }
-        ],
-    )
+        },
+    }
     _write_jsonl(
         settings.bucket_lookup_dir / f"{GRID_ID}.jsonl",
         [
@@ -88,6 +86,11 @@ def _settings(tmp_path, records):
             },
         ],
     )
+    settings.grids_dir.mkdir()
+    xr.Dataset(coords={"latitude": ("y", range(40, 70)), "longitude": ("x", range(40))}).to_netcdf(
+        settings.grids_dir / f"{GRID_ID}.nc"
+    )
+    seed_catalog(settings, dataset, records)
     return settings
 
 
@@ -161,7 +164,8 @@ def test_metadata_filter_retains_other_levels_but_excludes_stale_products(tmp_pa
     settings = _settings(tmp_path, [_partition()])
     plan = plan_query(_query(time_unit="Day", coarseness_factor=1), settings, refine=False)
     assert len(plan.matching_blocks) == 1
-    _write_jsonl(settings.product_index, [_partition(stale=True)])
+    with open_catalog(settings, write=True) as catalog:
+        catalog.mark_stale(_partition()["partition_id"])
     plan = plan_query(_query(), settings)
     assert plan.matching_blocks == ()
     assert plan.coverage.warnings == (

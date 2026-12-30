@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -86,6 +87,13 @@ def ensure_bucket_lookup(
 def read_bucket_lookup(path: Path) -> tuple[BucketWindowRecord, ...]:
     if not path.exists():
         raise FileNotFoundError(f"Missing bucket lookup: {path}")
+    status = path.stat()
+    return _cached_lookup(path, status.st_mtime_ns, status.st_size)
+
+
+@lru_cache(maxsize=64)
+def _cached_lookup(path: Path, modified_ns: int, size: int) -> tuple[BucketWindowRecord, ...]:
+    """Cache immutable grid lookups for both ingestion and query planning."""
     return tuple(
         BucketWindowRecord.from_dict(json.loads(line))
         for line in path.read_text(encoding="utf-8").splitlines()

@@ -11,11 +11,24 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 import string
 from typing import Any, Mapping, Self
 
 
 CATALOG_SCHEMA_VERSION = 1
+
+
+def canonical_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """Give equivalent numeric selectors one identity, including hPa text from forms."""
+    result = dict(parameters)
+    pressure = result.get("pressure_level")
+    if isinstance(pressure, str) and (match := re.fullmatch(r"(\d+)(?:\.0+)?", pressure.strip())):
+        result["pressure_level"] = int(match[1])
+    for name, value in result.items():
+        if isinstance(value, float) and value.is_integer():
+            result[name] = int(value)
+    return result
 
 
 def stable_128_bit_id(value: Mapping[str, Any]) -> str:

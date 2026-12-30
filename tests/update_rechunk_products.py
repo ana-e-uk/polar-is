@@ -3,30 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import json
+import hashlib
 from pathlib import Path
 
 import xarray as xr
 
 from polaris.config import Settings, get_settings
+from storage.catalog_store import open_catalog
+from storage.ingest_data.ingest_data import _ingestion_lock
 from storage.ingest_data.product_partitions import _chunk_encoding
-
-
-def _indexed_product_paths(settings: Settings) -> tuple[Path, ...]:
-    if not settings.product_index.is_file():
-        return ()
-    data_root = settings.product_index.parent.resolve()
-    paths = []
-    for line in settings.product_index.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        relative_path = json.loads(line)["relative_path"]
-        path = (data_root / relative_path).resolve()
-        if not path.is_relative_to(data_root):
-            raise ValueError(f"Product path leaves storage root: {relative_path}")
-        if path not in paths:
-            paths.append(path)
-    return tuple(paths)
+from storage.ingest_data.publication import staged_store, store_path
 
 
 def rechunk_product_file(path: Path, target_chunk_bytes: int) -> None:
@@ -55,14 +41,22 @@ def rechunk_products(
     *,
     target_chunk_bytes: int = 4 * 1024 * 1024,
 ) -> tuple[Path, ...]:
-    """Rechunk every indexed product, preserving paths and catalog records."""
+    """Refresh sizes and revisions in the same staged transaction as the rechunked files."""
     settings = settings or get_settings()
-    paths = _indexed_product_paths(settings)
-    for path in paths:
-        if not path.is_file():
-            raise FileNotFoundError(f"Indexed product does not exist: {path}")
-        rechunk_product_file(path, target_chunk_bytes)
-    return paths
+    if not settings.catalog_db.is_file():
+        return ()
+    paths = []
+    with _ingestion_lock(settings), staged_store(settings) as staged:
+        with open_catalog(staged, write=True) as catalog:
+            for row in catalog.products():
+                path = store_path(staged, row["relative_path"])
+                rechunk_product_file(path, target_chunk_bytes)
+                with path.open("rb") as stream:
+                    row["revision"] = hashlib.file_digest(stream, "sha256").hexdigest()
+                row["size_bytes"] = path.stat().st_size
+                catalog.save_product(row)
+                paths.append(settings.products_dir.parent / row["relative_path"])
+    return tuple(paths)
 
 
 def main() -> None:

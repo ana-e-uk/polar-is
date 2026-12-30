@@ -206,12 +206,13 @@ def test_finer_than_native_cannot_be_proven_by_daily_shortcut(tmp_path):
 
 
 def test_stale_products_never_supply_values_or_bounds(tmp_path):
-    from test_ingest_data import _write_jsonl
+    from storage.catalog_store import open_catalog
 
     settings = settings_for_access(tmp_path)
     batch(settings, tmp_path / "a", DATES, 3, ALL)
-    rows = [dict(r, stale=True) for r in products(settings).values()]
-    _write_jsonl(settings.product_index, rows)
+    with open_catalog(settings, write=True) as catalog:
+        for row in catalog.products():
+            catalog.mark_stale(row["partition_id"])
     q = query(function="find-area", predicate="gt", filter_value=0)
     result = execute_query(q, settings, approximate=True)
     assert not result.groups
@@ -493,29 +494,37 @@ def combined_settings(root):
 
 
 def test_combined_precedes_local_sources_and_recovers_missing_day(tmp_path, monkeypatch):
+    from polaris.services.result_serializer import serialize_result
     from polaris.services.acquisition import plan_download
     from storage.query_data import fallback
 
     s = combined_settings(tmp_path)
+    for dataset in ("a", "b", "c"):
+        s.name_docs["test"][dataset]["citation"] = f"Provider {dataset}"
     q = query(repository="polaris", dataset="combined", time_unit="Day")
     for dataset, value in (("a", 2), ("b", 6)):
         batch(s, tmp_path / dataset, DATES, value, levels((1, "day")), dataset=dataset)
     with monkeypatch.context() as m:
         m.setattr(fallback, "source_days", lambda *_: pytest.fail("already combined"))
         assert plan_download(q, s) is None
-        assert execute_query(q, s).groups[0].data.temp.item() == pytest.approx(4)
+        result = execute_query(q, s)
+        assert result.groups[0].data.temp.item() == pytest.approx(4)
+        group = serialize_result(result, s, lambda _: "")["groups"][0]
+        assert group["citations"] == ["Provider a", "Provider b"]
+        assert "selected days" in group["citation_note"]
     s.combined_dataset["enabled"] = False
     for dataset, value in (("a", 4), ("b", 8)):
         batch(s, tmp_path / (dataset+"2"), DATES + pd.Timedelta(days=1), value,
               levels((1, "year")), dataset=dataset)
     s.combined_dataset["enabled"] = True
     q.update(time_end="2020-01-02")
-    before = s.product_index.read_bytes()
+    before = s.catalog_db.read_bytes()
     assert plan_download(q, s) is None
     out = execute_query(q, s).groups[0]
     assert not out.miss_set
+    assert out.contributors == (("test", "a"), ("test", "b"))
     np.testing.assert_allclose(out.data.temp, [4, 6])
-    assert s.product_index.read_bytes() == before
+    assert s.catalog_db.read_bytes() == before
     np.testing.assert_allclose(execute_query(query(time_unit="Day"), s).groups[0].data.temp, 2)
 
 
@@ -572,10 +581,10 @@ def test_local_combination_reads_only_requested_native_window(tmp_path, monkeypa
 def test_different_variable_cannot_register_another_grid_for_same_domain(tmp_path):
     s = settings_for_access(tmp_path)
     batch(s, tmp_path / "first", DATES, 1, levels((1, "day")))
-    before = s.product_index.read_bytes()
+    before = s.catalog_db.read_bytes()
     with pytest.raises(ValueError, match="canonical grid"):
         batch(s, tmp_path / "second", DATES, 1, levels((1, "day")), variable="p", lon=20)
-    assert s.product_index.read_bytes() == before
+    assert s.catalog_db.read_bytes() == before
 
 
 def test_unpublished_combined_summary_is_invalidated_before_recombination(tmp_path):

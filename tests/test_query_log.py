@@ -21,6 +21,7 @@ def test_query_log_appends_complete_json_lines(tmp_path):
     append_query_log(
         path,
         job_id="job-two",
+        accepted=False,
         client="unexpected-client",
         owner="alice",
         outputs=("netcdf",),
@@ -32,6 +33,7 @@ def test_query_log_appends_complete_json_lines(tmp_path):
     assert records == [
         {
             "job_id": "job-one",
+            "accepted": True,
             "submitted_at": "2026-09-23T12:30:00Z",
             "client": "interface",
             "owner": "anonymous",
@@ -40,6 +42,7 @@ def test_query_log_appends_complete_json_lines(tmp_path):
         },
         {
             "job_id": "job-two",
+            "accepted": False,
             "submitted_at": "2026-09-23T12:31:00Z",
             "client": "api",
             "owner": "alice",
