@@ -23,11 +23,12 @@ vite.config.d.ts
 *.nc
 *.nc4
 sampledata/
+storage/data/
 data/
 tmp/
 scratch/
 downloads/
 derived-results/
 docs/
-
+/initialization/
 desktop_ingest/
