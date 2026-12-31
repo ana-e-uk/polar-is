@@ -57,7 +57,7 @@ def test_schedule_remaps_archive_without_accessing_it_and_preserves_priority(tmp
     assert old.path == tmp_path / "mounted" / "era5" / "tp.nc"
     assert old.record["file_paths"] == [str(old.path)]
     assert old.record["aggregation"] == "accumulated"
-    assert old.record["levels"][0]["years"] == ["current"]
+    assert old.record["levels"][0]["years"] == ["rolling-year"]
     assert not (tmp_path / "mounted").exists()
 
 

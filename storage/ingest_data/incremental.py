@@ -304,7 +304,7 @@ def _with_retained_cells(chunk, info, settings, catalog):
     return result
 
 
-def _publish_native_levels(chunk, info, levels, area, settings, catalog, current_year):
+def _publish_native_levels(chunk, info, levels, area, settings, catalog, current_month):
     """Keep requested native labels and their exact spatial acquisition mask."""
     written = []
     stats = None
@@ -313,8 +313,8 @@ def _publish_native_levels(chunk, info, levels, area, settings, catalog, current
             continue
         if level.coarseness_factor == 1:
             # Rollover limits new coverage. Retained peers still accept corrections.
-            year = chunk.get_index("timestamp")[0].year
-            restricted = bool(level.years) and year not in level.resolved_years(current_year)
+            month = chunk.get_index("timestamp")[0].to_period("M")
+            restricted = not level.retains_month(month, current_month)
             data = chunk.value.to_dataset(name=info["variable"])
             data["polaris_covered_count"] = chunk.present.astype("uint8")
             written.extend(write_product_partitions(data, info, level, settings, catalog, existing_only=restricted))
@@ -485,7 +485,7 @@ def _source_tiles(record, native, settings, catalog):
 
 def ingest_batch(records, settings):
     """Collect all intersecting shards before publishing each tile and month once."""
-    current_year = hierarchy.current_utc_year()
+    current_month = hierarchy.current_utc_month()
     tiles = {}
     with open_catalog(settings, write=True) as catalog, ExitStack() as stack:
         for record in records:
@@ -507,7 +507,7 @@ def ingest_batch(records, settings):
                 fields[key] = info, set()
             field, days = fields[key]
             info["levels"] = field["levels"]
-            parts, changed = _ingest_tile(info, area, months, variant, settings, catalog, current_year)
+            parts, changed = _ingest_tile(info, area, months, variant, settings, catalog, current_month)
             written.extend(parts)
             days.update(changed)
         # One daily combination spans all tiles of the contributing field.
@@ -517,7 +517,7 @@ def ingest_batch(records, settings):
     return written
 
 
-def _ingest_tile(info, area, months, variant, settings, catalog, current_year):
+def _ingest_tile(info, area, months, variant, settings, catalog, current_month):
     """Update native peers and derive missing calendar cells only for affected periods."""
     series = info["series_id"]
     levels = product_policy(info, info["temporal_resolution"], settings)
@@ -555,7 +555,7 @@ def _ingest_tile(info, area, months, variant, settings, catalog, current_year):
             rows.append(row)
         chunk = _overlay(pieces, info["shape"])
         prior_days = set(row["day_revisions"])
-        peers = _publish_native_levels(chunk, info, levels, area, settings, catalog, current_year)
+        peers = _publish_native_levels(chunk, info, levels, area, settings, catalog, current_month)
         if hourly:
             peers.extend(_publish_hours(chunk, row, hourly, area, settings, catalog))
         written.extend(peers)

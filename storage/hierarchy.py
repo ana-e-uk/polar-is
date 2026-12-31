@@ -33,14 +33,19 @@ def utc_index(timestamps):
     return pd.DatetimeIndex(pd.to_datetime(timestamps, utc=True)).tz_localize(None)
 
 
+def current_utc_month():
+    now = datetime.now(timezone.utc)
+    return pd.Period(year=now.year, month=now.month, freq="M")
+
+
 def current_utc_year():
     """Use the same calendar as provider timestamp labels."""
-    return datetime.now(timezone.utc).year
+    return current_utc_month().year
 
 
 def _ordered_years(years):
-    """Keep the rolling rule first, followed by any explicit year exceptions."""
-    return tuple(sorted(set(years), key=lambda y: 0 if y == "current" else y))
+    """Keep named rules first, followed by numeric year exceptions."""
+    return tuple(sorted(set(years), key=lambda y: (isinstance(y, int), y)))
 
 
 @dataclass(frozen=True, order=True)
@@ -49,9 +54,11 @@ class HierarchyLevel:
     coarseness_factor: int
     years: tuple[int | str, ...] = ()
 
-    def resolved_years(self, current_year):
-        """Resolve the rolling rule for one run without changing the saved policy."""
-        return sorted({current_year if y == "current" else y for y in self.years})
+    def retains_month(self, month, current_month):
+        """Apply the inclusive UTC month window and any explicit year exceptions."""
+        return (not self.years or month.year in self.years
+                or ("current" in self.years and month.year == current_month.year)
+                or ("rolling-year" in self.years and current_month - 12 <= month <= current_month))
 
     def resolution(self, native):
         return native if self.time_unit == "Source" else RESOLUTIONS[self.time_unit]
@@ -75,9 +82,9 @@ def calendar_units(native, *, include_native=False):
 
 
 def default_levels(native="1H"):
-    """Retain full native observations for the current UTC year and rollups for all years."""
+    """Retain full native observations for the current and 12 prior UTC months and rollups for all years."""
     levels = (
-        HierarchyLevel("Source", 1, ("current",)),
+        HierarchyLevel("Source", 1, ("rolling-year",)),
         HierarchyLevel("Source", 4),
         HierarchyLevel("Hour", 2),
         HierarchyLevel("Day", 2),
@@ -127,9 +134,11 @@ def product_policy(record, native, settings):
         if "years" in item:
             selected = item["years"]
             if (unit != "Source" or factor != 1 or not isinstance(selected, list)
-                    or not selected or any(y != "current" and (type(y) is not int or not 1 <= y <= 9999)
-                                           for y in selected)):
-                raise ValueError('years requires a nonempty list of years or "current" on source/source')
+                    or not selected or any(
+                        y not in ("current", "rolling-year") and (type(y) is not int or not 1 <= y <= 9999)
+                        for y in selected
+                    )):
+                raise ValueError('Use a nonempty list of years, "current" or "rolling-year" on source/source')
             years = _ordered_years(selected)
         level = HierarchyLevel(unit, factor, years)
         if ORDER.index(level.resolution(native)) < ORDER.index(native):

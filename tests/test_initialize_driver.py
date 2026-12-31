@@ -179,11 +179,11 @@ def test_overbudget_measured_stage_discards_receipt_and_files(fixture, monkeypat
 def test_phase_boundary_and_retention_rollover(fixture, monkeypatch):
     settings, archive, spans = fixture
     spans[1] = replace(spans[1], phase=2)
-    monkeypatch.setattr(driver.hierarchy, "current_utc_year", lambda: 2026)
+    monkeypatch.setattr(driver.hierarchy, "current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     driver.run(spans[:1], settings, archive, LIMITS)
     progress = Progress(settings.products_dir.parent)
     assert progress.year == 2026 and progress.latest["phase-1"] == "verified"
-    monkeypatch.setattr(driver.hierarchy, "current_utc_year", lambda: 2027)
+    monkeypatch.setattr(driver.hierarchy, "current_utc_month", lambda: pd.Period("2027-01", freq="M"))
     with pytest.raises(ValueError, match="accept-rollover"):
         driver.run(spans, settings, archive, LIMITS)
     result = driver.run(spans, settings, archive, LIMITS, accept_rollover=True)
@@ -215,3 +215,18 @@ def test_mount_and_pilot_verification_are_separate_from_publication(fixture, mon
     assert progress.latest["pilot-validation"] == "verified"
     with pytest.raises(ValueError, match="separate stores"):
         driver.run(spans, settings, archive, LIMITS)
+
+
+def test_month_change_during_staging_discards_unpublished_batch(fixture, monkeypatch):
+    settings, archive, spans = fixture
+    ingest = driver.ingest_batch
+    monkeypatch.setattr(driver.hierarchy, "current_utc_month", lambda: pd.Period("2027-01", freq="M"))
+
+    def cross_month(records, staged):
+        ingest(records, staged)
+        monkeypatch.setattr(driver.hierarchy, "current_utc_month", lambda: pd.Period("2027-02", freq="M"))
+
+    monkeypatch.setattr(driver, "ingest_batch", cross_month)
+    with pytest.raises(ValueError, match="UTC month changed"):
+        driver.run(spans, settings, archive, LIMITS)
+    assert not committed(settings)

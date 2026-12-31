@@ -657,12 +657,12 @@ def test_native_aliases_preserve_spatial_factors_and_historical_corrections(tmp_
     from storage.hierarchy import default_levels
 
     settings = settings_for_access(tmp_path)
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2020)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2020-12", freq="M"))
     batch(settings, tmp_path / "old", DATES[:2], 4, default_levels() + levels((4, "hour")))
     assert selected(plan_query(query(function="get-data"), settings)) == {("Source", 1)}
     assert selected(plan_query(query(), settings)) == {("Source", 4)}
     assert len(products(settings)) == 2
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2021)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2021-12", freq="M"))
     batch(settings, tmp_path / "update", DATES, 9, default_levels())
     for unit in ("Source", "Hour"):
         q = query(function="get-data", time_unit=unit)

@@ -104,7 +104,7 @@ def _verify_tiles(catalog, source, times, window):
         raise ValueError("Missing continuation coverage for this source batch. Audit the store.")
 
 
-def _publish(settings, source, times, window, event, limits):
+def _publish(settings, source, times, window, event, limits, priced_month):
     """Run Polaris validation and staging on a private slice, without consuming the archive or queue."""
     with TemporaryDirectory(prefix="initialization-", dir=settings._downloaded.parent) as temp:
         work = Path(temp)
@@ -124,8 +124,8 @@ def _publish(settings, source, times, window, event, limits):
             ingest_batch(checked, staged)
             with open_catalog(staged) as catalog:
                 _verify_tiles(catalog, source, times, window)
-            if hierarchy.current_utc_year() != event["resolved_native_year"]:
-                raise ValueError("UTC year changed while staging. Recheck retention before resuming.")
+            if hierarchy.current_utc_month() != priced_month:
+                raise ValueError("UTC month changed while staging. Recheck retention before resuming.")
             record_publication(staged, event["batch_id"], event["phase"])
             event["peak_scratch_bytes"] = (
                 sum(p.stat().st_size for p in work.iterdir())
@@ -200,7 +200,8 @@ def _load_span(span, revision, settings, archive, limits, progress, receipts, ye
             continue
         if counts["published"] == limits.max_batches:
             return False
-        if hierarchy.current_utc_year() != year:
+        priced_month = hierarchy.current_utc_month()
+        if priced_month.year != year:
             raise ValueError("UTC year changed. Review retention before restarting.")
         if progress.dirty - {span.phase}:
             raise ValueError(f"Resume unfinished phase {sorted(progress.dirty)} first")
@@ -213,7 +214,7 @@ def _load_span(span, revision, settings, archive, limits, progress, receipts, ye
             progress.append(event, "running", source_status="running")
             print(f"Phase {span.phase}, line {span.line}: {source.canonical} "
                   f"{batch.start.date()} to {batch.stop.date()} exclusive {batch.window}", flush=True)
-            _publish(settings, source, times, batch.window, event, limits)
+            _publish(settings, source, times, batch.window, event, limits, priced_month)
         except InsufficientStorageError as error:
             # When the reserve alone consumes all headroom, even a single tile cannot fit.
             budget = storage_budget(settings)
@@ -288,7 +289,7 @@ def run(spans, settings, archive, limits, *, pilot=False, accept_rollover=False)
         if progress.dirty - {s.phase for s in spans}:
             raise ValueError(f"Resume unfinished phase {sorted(progress.dirty)} first")
         if progress.year is not None and progress.year != year and not accept_rollover:
-            raise ValueError("UTC year differs from prior run. Review current-year retention and use --accept-rollover.")
+            raise ValueError("UTC year differs from prior run. Review native retention and use --accept-rollover.")
         _retry_pending(settings, progress, limits)
         revisions = inspect_plan(spans, settings)
         for phase, grouped in groupby(spans, key=lambda span: span.phase):

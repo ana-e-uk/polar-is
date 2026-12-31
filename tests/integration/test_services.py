@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 
@@ -179,7 +180,7 @@ def test_monitor_approval_and_limits(service, tmp_path, era):
 
 
 def test_historical_native_download_is_explicit_and_reusable(service, tmp_path, era, monkeypatch):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     client, s, archive = service
     ingest(s, record(tmp_path / "history.nc", era))
     hourly = query(function="timeseries", time_unit="Hour")
@@ -190,18 +191,18 @@ def test_historical_native_download_is_explicit_and_reusable(service, tmp_path, 
     levels = coarse["records"][0]["levels"]
     assert levels.count({"space": "coarsen-4", "time": "source"}) == 1
     assert not any(level["time"] == "hour" for level in levels)
-    assert [level["years"] for level in levels if "years" in level] == [["current"]]
+    assert [level["years"] for level in levels if "years" in level] == [["rolling-year"]]
     across_years = plan_download(dict(hourly, time_start="2024-12-31"), s)
     record_to_add, = across_years["records"]
     assert record_to_add["remote"]["start"] == record_to_add["remote"]["end"] == "2024-12-31"
-    assert [v["years"] for v in record_to_add["levels"] if "years" in v] == [["current", 2024, 2025]]
+    assert [v["years"] for v in record_to_add["levels"] if "years" in v] == [["rolling-year", 2024, 2025]]
     corner = dict(hourly, region=dict(west=10, east=10.25, south=52, north=52.25))
     pending = submit(client, corner)
     assert not archive.calls
     result = decide(client, pending, "download")
     check(result["result"]["groups"][0]["data"]["values"], reference(era, 2)[:24, 0, 0])
     saved = read_datasets(s)[0]["variables"]["2m_temperature"]["levels"]
-    assert [v["years"] for v in saved if "years" in v] == [["current", 2025]]
+    assert [v["years"] for v in saved if "years" in v] == [["rolling-year", 2025]]
     assert submit(client, corner)["status"] == "completed"
     assert len(archive.calls) == 1
 
@@ -212,10 +213,10 @@ def test_default_native_years_survive_approval_and_retirement(service, tmp_path,
     old = query(time_unit="Hour", time_start="2022-01-01", time_end="2022-01-01")
     proposal = plan_download(old, s)
     levels_requested = proposal["records"][0]["levels"]
-    assert [v["years"] for v in levels_requested if "years" in v] == [["current", 2022]]
+    assert [v["years"] for v in levels_requested if "years" in v] == [["rolling-year", 2022]]
     recent = query(time_unit="Hour", time_start="2025-01-04", time_end="2025-01-04")
     requested = plan_download(recent, s)["records"][0]["levels"]
-    assert [v["years"] for v in requested if "years" in v] == [["current"]]
+    assert [v["years"] for v in requested if "years" in v] == [["rolling-year"]]
     assert not archive.calls
     # Keep the two coarse levels in use so the monitor retires the native level.
     for i, (unit, factor) in enumerate([("Source", 4), ("Day", 2)]):
@@ -224,7 +225,7 @@ def test_default_native_years_survive_approval_and_retirement(service, tmp_path,
                          outputs=("netcdf",), submitted_at=datetime.now(timezone.utc), client="api")
     s.access.update(total_storage_bytes=(storage_bytes(s)-1)*4//3)
     plan = propose(s)
-    assert plan["remove"][0]["level"]["years"] == ["current"]
+    assert plan["remove"][0]["level"]["years"] == ["rolling-year"]
     apply_plan(plan, plan["id"], s)
     retained = read_datasets(s)[0]["variables"]["2m_temperature"]["levels"]
     assert not any("years" in level for level in retained)

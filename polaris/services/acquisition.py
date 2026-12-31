@@ -176,8 +176,9 @@ def _policy(q, settings, source, *, combined=False):
             and years):
         # Approval extends retention over the queried years, even if only some need transfers.
         retained = HierarchyLevel("Source", 1, tuple(years))
-        covered = set(retained.resolved_years(hierarchy.current_utc_year()))
-        extra = tuple(y for y in range(q.time_start.year, q.time_end.year + 1) if y not in covered)
+        current_month = hierarchy.current_utc_month()
+        months = pd.period_range(q.time_start, q.time_end, freq="M")
+        extra = tuple(sorted({m.year for m in months if not retained.retains_month(m, current_month)}))
         if extra:
             levels.append(HierarchyLevel("Source", 1, extra).to_dict())
     elif level.to_dict() not in levels:

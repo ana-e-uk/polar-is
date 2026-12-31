@@ -746,3 +746,22 @@ def test_provider_reuses_full_grid_registered_by_another_variable(service, tmp_p
     proposal = plan_download(remote_query(variable="surface_pressure"), settings)
     assert proposal["requests"][0]["grid_id"] == grid
     assert not cds.calls
+
+
+def test_approval_adds_year_only_for_month_outside_rolling_policy(service, monkeypatch):
+    import pandas as pd
+    from storage.catalog_store import Catalog
+    from storage.hierarchy import default_levels
+
+    _, settings, cds = service
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2027-02", freq="M"))
+    monkeypatch.setattr(Catalog, "policy", lambda *args: dict(levels=default_levels()))
+
+    def approved_years(day):
+        q = remote_query(time_unit="Hour", time_start=day, time_end=day)
+        record, = plan_download(q, settings)["records"]
+        return next(v["years"] for v in record["levels"] if "years" in v)
+
+    assert approved_years("2026-02-01") == ["rolling-year"]
+    assert approved_years("2026-01-31") == ["rolling-year", 2026]
+    assert not cds.calls

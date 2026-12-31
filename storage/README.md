@@ -211,6 +211,8 @@ Example management policy for ERA5 temperature.
 | `levels` | No | Hierarchy levels to retain |
 | `remote` | No | Instructions for retrieving observations from a provider |
 
+By default, full-resoulution source observations are kept for the previous 12 months (`"years": ["rolling-year"])`. Older products are not removed automatically when this window changes. 
+
 Include `levels` to select which products should be stored.
 ```json
 {

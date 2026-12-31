@@ -4,6 +4,7 @@ import os
 import sys
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 
 from .local_data import ERA, extract, source_path
@@ -28,4 +29,4 @@ def era():
 @pytest.fixture
 def current_2025(monkeypatch):
     """Exercise current-year retention on the original 2025 provider timestamps."""
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2025)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2025-12", freq="M"))

@@ -41,7 +41,7 @@ def remote(**updates):
 
 @pytest.mark.parametrize("days", [1, 365])
 def test_storage_approval_uses_actual_grid_and_final_calendar_products(tmp_path, monkeypatch, days):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     settings = _settings(tmp_path)
     settings.name_docs = get_settings().name_docs
     dates = pd.date_range("2025-01-01", periods=days * 24, freq="h")

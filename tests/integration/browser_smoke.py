@@ -11,6 +11,7 @@ import threading
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 import numpy as np
+import pandas as pd
 import pytest
 import uvicorn
 
@@ -94,7 +95,7 @@ await fetch("/report", {method:"POST", headers:{"Content-Type":"application/json
 
 @pytest.mark.parametrize("year, factor", [(2025, 1), (2026, 2)])
 def test_browser(tmp_path, era, monkeypatch, year, factor):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: year)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period(year=year, month=12, freq="M"))
     s = store(tmp_path / "data")
     # A second dataset with distinct values makes independently chosen ranges visible.
     s.combined_dataset["enabled"] = False

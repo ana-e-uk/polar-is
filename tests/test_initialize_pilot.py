@@ -54,7 +54,7 @@ def test_pilot_selection_is_bounded_and_checks_selectors(tmp_path):
 def test_pilot_checks_published_values_and_never_uses_combined_fallback(tmp_path, monkeypatch):
     monkeypatch.setenv("POLARIS_DATA_ROOT", str(tmp_path / "data"))
     settings = get_settings.__wrapped__()
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2027)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2027-01", freq="M"))
     monkeypatch.setitem(CARRA_DOMAINS, "east", (4, 4))
     template = add_rectilinear_bounds(xr.Dataset(coords={
         "latitude": ("y", 69.75 + .25 * np.arange(4)),

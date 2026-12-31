@@ -21,7 +21,7 @@ def grid():
 
 
 def test_hierarchy_and_reusable_grid(grid, monkeypatch):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2024)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2024-12", freq="M"))
     dates = pd.date_range("2024-01-01", "2024-12-31T23", freq="h")
     fresh = estimate_ingestion(500_000, grid, dates, "1H")
     levels = {(r["space"], r["time"]): r for r in fresh["levels"]}
@@ -52,16 +52,16 @@ def test_native_retention_rolls_over_without_reloading_policy(grid, monkeypatch)
         return next(r for r in estimate["levels"] if r["time"] == r["space"] == "source")
 
     dates = pd.date_range("2025-12-31", periods=72, freq="h")
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2025)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2025-12", freq="M"))
     result = estimate_ingestion(500_000, grid, dates, "1H")
-    assert native(result)["years"] == ["current"]
+    assert native(result)["years"] == ["rolling-year"]
     assert native(result)["effective_years"] == [2025]
     assert native(result)["labels"] == 24
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     next_year = estimate_ingestion(500_000, grid, dates, "1H")
-    assert native(next_year)["effective_years"] == [2026]
-    assert native(next_year)["labels"] == 48
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2027)
+    assert native(next_year)["effective_years"] == [2025, 2026]
+    assert native(next_year)["labels"] == 72
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2027-12", freq="M"))
     history = estimate_ingestion(500_000, grid, dates, "1H")
     assert all(native(history)[key] == 0 for key in ("labels", "files", "estimated_bytes"))
     assert history["estimated_seconds"] < result["estimated_seconds"]
@@ -76,8 +76,27 @@ def test_native_retention_rolls_over_without_reloading_policy(grid, monkeypatch)
     assert native(estimate_ingestion(500_000, grid, dates, "1H", explicit))["labels"] == 24
 
 
+def test_rolling_month_boundary_and_calendar_exceptions(grid, monkeypatch):
+    dates = pd.date_range("2025-12-31", "2026-02-01T23", freq="h")
+
+    def native(month, years=None):
+        monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period(month, freq="M"))
+        policy = None if years is None else dict(
+            aggregation="average", levels=[dict(space="source", time="source", years=years)])
+        result = estimate_ingestion(50_000, grid, dates, "1H", policy)
+        return next(r for r in result["levels"] if r["time"] == r["space"] == "source")
+
+    january = native("2027-01")
+    assert january["rolling_start_month"] == "2026-01"
+    assert january["rolling_end_month"] == "2027-01"
+    assert january["labels"] == 32 * 24
+    assert native("2027-02")["labels"] == 24
+    assert native("2027-01", ["current"])["labels"] == 0
+    assert native("2027-01", ["rolling-year", 2025])["labels"] == len(dates)
+
+
 def test_missing_observation_counts_pending_and_calendar_gaps(grid, monkeypatch):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2027-01", freq="M"))
     index = pd.date_range("2025-01-01", periods=365*8, freq="3h")
     dates = index.drop(pd.Timestamp("2025-10-20"))
     result = estimate_ingestion(500_000, grid, dates, "3H")
@@ -92,7 +111,7 @@ def test_missing_observation_counts_pending_and_calendar_gaps(grid, monkeypatch)
 
 
 def test_manual_cli_and_metadata_only_file(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"records": [dict(aggregation="average", temporal_resolution="1H")]}))
     path = tmp_path / "sample.nc"
@@ -119,7 +138,7 @@ def test_manual_cli_and_metadata_only_file(tmp_path, capsys, monkeypatch):
     full = json.loads(capsys.readouterr().out)
     for result in (cropped, full):
         native = next(r for r in result["levels"] if "years" in r)
-        assert native["effective_years"] == [2026] and native["labels"] == 0
+        assert native["effective_years"] == [] and native["labels"] == 0
     assert full["grid_shape"] == cropped["grid_shape"] == [721, 1440]
     assert full["estimated_bytes"]["grid_and_buckets"] == 0
     assert full["estimated_bytes"]["products"] > cropped["estimated_bytes"]["products"]
@@ -196,7 +215,7 @@ def test_replay_overlap_and_failed_preview_leave_live_store_intact(tmp_path, mon
 
 
 def test_utc_offset_changes_calendar_date_before_estimating(grid, monkeypatch):
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     def run(start):
         dates = pd.date_range(start, periods=24, freq="h")
         return estimate_ingestion(10_000, grid, dates, "1H")
@@ -234,7 +253,7 @@ def test_cf_time_offset_uses_one_utc_day_for_estimation_ingestion_and_queries(tm
     from test_ingestion_windows import ingest
     from storage.query_data.executor import execute_query
 
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     path = tmp_path / "offset.nc"
     data = xr.Dataset(
         {"p": (("time", "latitude", "longitude"), np.ones((24, 2, 2)), {"units": "mm"})},

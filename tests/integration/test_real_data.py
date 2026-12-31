@@ -228,7 +228,7 @@ def test_controlled_combination_and_local_fallback(tmp_path, era):
 
 def test_historical_full_calendar_on_small_grid(tmp_path, monkeypatch):
     # Use a separate small canonical grid to exercise a whole year on modest hardware.
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     s = store(tmp_path / "data")
     s.name_docs[CDS]["era_sample"] = deepcopy(s.name_docs[CDS][ERA])
     data = extract(ERA, "2025-01-01", "2025-12-31", slice(145, 153), slice(40, 48))

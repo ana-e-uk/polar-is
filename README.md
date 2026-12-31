@@ -183,15 +183,9 @@ Hersbach, H., Bell, B., Berrisford, P., Biavati, G., Horányi, A., Muñoz Sabate
 
 ## Publications
 **POLARIS data infrastructure**
-- Yuchuan Huang, Ana Elena Uribe, Youssef Hussein, Kareem Eldahshoury,
-Grant Ogren, Mohamed F. Mokbel. Polaris: An Interactive and Scalable
-Data Infrastructure for Polar Science. PVLDB, 18(11): 4644 - 4652, 2025. doi:10.14778/3749646.3749719
+- Yuchuan Huang, Ana Elena Uribe, Youssef Hussein, Kareem Eldahshoury, Grant Ogren, Mohamed F. Mokbel. Polaris: An Interactive and Scalable Data Infrastructure for Polar Science. PVLDB, 18(11): 4644 - 4652, 2025. doi:10.14778/3749646.3749719
 - Artifacts: https://github.com/iharp3/Polaris-VLDB2025
 
 **Shared index for heterogeneous polar datasets**
-- Ana Elena Uribe and Mohamed F. Mokbel. 2026. A Shared Index for Het-
-erogeneous Polar Datasets. In The 34th ACM International Conference on
-Advances in Geographic Information Systems (SIGSPATIAL ’26), Novem-
-ber 03–06, 2026, Riverside, CA, USA. ACM, New York, NY, USA, 4 pages.
-https://doi.org/10.1145/3841645.3843382
+- Ana Elena Uribe and Mohamed F. Mokbel. 2026. A Shared Index for Heterogeneous Polar Datasets. In The 34th ACM International Conference on Advances in Geographic Information Systems (SIGSPATIAL ’26), November 03–06, 2026, Riverside, CA, USA. ACM, New York, NY, USA, 4 pages. doi.org/10.1145/3841645.3843382
 - Code: https://github.com/ana-e-uk/polar-is

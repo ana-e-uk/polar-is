@@ -146,14 +146,14 @@ def test_reject_invalid_policy(change, tmp_path):
         product_policy({**record, **change}, "3H", settings_for(tmp_path))
 
 
-def test_default_retention_applies_per_year_across_batches(tmp_path, monkeypatch):
+def test_default_retention_applies_per_month_across_batches(tmp_path, monkeypatch):
     s = settings_for(tmp_path)
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2024)
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2025-01", freq="M"))
     dates = pd.date_range("2023-12-31", periods=48, freq="h")
     batch(s, tmp_path / "both", dates, 1, default_levels())
     saved = read_datasets(s)[0]["variables"]["temp"]["levels"]
-    assert [r["years"] for r in saved if "years" in r] == [["current"]]
-    monkeypatch.setattr("storage.hierarchy.current_utc_year", lambda: 2026)
+    assert [r["years"] for r in saved if "years" in r] == [["rolling-year"]]
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period("2026-12", freq="M"))
     batch(s, tmp_path / "recent", pd.date_range("2026-12-31", periods=48, freq="h"),
           2, saved)
     # A late delivery for 2024 must not publish another native partition.
@@ -633,3 +633,22 @@ def test_edge_coverage_counts_only_real_positions_and_ignores_latitude_weights(t
     assert values_from_statistics(product, "average").isnull().all()
     product["polaris_covered_count"] = (("timestamp", "y", "x"), [[[3, 1], [0, 1]]])
     np.testing.assert_array_equal(spatial_coverage_percent(product, row)[0], [[75, 50], [0, 100]])
+
+
+@pytest.mark.parametrize("month, expected", [
+    ("2027-01", {"2026-01", "2026-02"}),
+    ("2027-02", {"2026-02"}),
+])
+def test_native_rolling_cutoff_preserves_coarse_products(tmp_path, monkeypatch, month, expected):
+    monkeypatch.setattr("storage.hierarchy.current_utc_month", lambda: pd.Period(month, freq="M"))
+    settings = settings_for(tmp_path)
+    dates = pd.date_range("2026-01-31", periods=48, freq="h")
+    batch(settings, tmp_path / "cutoff", dates, 1, default_levels())
+    rows = list(products(settings).values())
+
+    def months(factor):
+        return {r["time_start"][:7] for r in rows if r["temporal_resolution"] == "Source"
+                and r["coarseness_factor"] == factor}
+
+    assert months(1) == expected
+    assert months(4) == {"2026-01", "2026-02"}

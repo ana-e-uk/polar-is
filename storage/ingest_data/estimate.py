@@ -44,7 +44,7 @@ def estimate_ingestion(file_bytes, grid, timestamps, cadence, policy=None, *,
     """Estimate fresh managed bytes and elapsed seconds without opening a data field."""
     settings = settings or get_settings()
     policy = {"aggregation": "average"} if policy is None else policy
-    current_year = hierarchy.current_utc_year()
+    current_month = hierarchy.current_utc_month()
     cadence = normalize_temporal_resolution(cadence)
     dates = utc_index(timestamps)
     if type(file_bytes) is not int or file_bytes <= 0:
@@ -97,8 +97,13 @@ def estimate_ingestion(file_bytes, grid, timestamps, cadence, policy=None, *,
         labels = complete[level.resolution(cadence)]
         product = level.to_dict()
         if level.years:
-            product["effective_years"] = level.resolved_years(current_year)
-            labels = labels[labels.year.isin(product["effective_years"])]
+            periods = labels.to_period("M")
+            retained = [m for m in periods.unique() if level.retains_month(m, current_month)]
+            labels = labels[periods.isin(retained)]
+            product["effective_years"] = sorted({m.year for m in retained})
+            if "rolling-year" in level.years:
+                product["rolling_start_month"] = str(current_month - 12)
+                product["rolling_end_month"] = str(current_month)
         native = level.time_unit == "Source"
         partitions = partition_periods(labels, level.time_unit)
         files = len(tiles) * partitions.nunique()
@@ -263,7 +268,7 @@ def main(argv=None):
     parser.add_argument("--samples", type=int, help="Contiguous timestamp count for --bytes")
     parser.add_argument("--cadence", type=normalize_temporal_resolution, choices=FREQUENCIES)
     parser.add_argument("--policy", type=Path, help="One management record. Default levels keep "
-                        "native factor 1 only for the current UTC year.")
+                        "native factor 1 for the current UTC month and the preceding 12 months.")
     parser.add_argument("--reuse-grid", action="store_true", help="Grid and buckets already registered")
     parser.add_argument("--preview", action="store_true",
                         help="Measure an actual --file against the configured store using --policy")
